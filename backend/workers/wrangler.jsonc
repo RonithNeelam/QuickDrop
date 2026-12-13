@@ -23,6 +23,6 @@
     "SUPABASE_URL": "https://frhlfisnyxmbtplbthra.supabase.co",
     "R2_ACCOUNT_ID": "74ae695f30f44861847e2ddea3934719",
     "R2_BUCKET_NAME": "quickdrop-files",
-    "ALLOWED_ORIGINS": ""
+    "ALLOWED_ORIGINS": "chrome-extension://mnognblemdohipiboopjpbiodihcnlnj"
   }
 }

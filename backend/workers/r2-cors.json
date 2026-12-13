@@ -1,0 +1,13 @@
+{
+  "rules": [
+    {
+      "id": "quickdrop-extension",
+      "allowed": {
+        "origins": ["chrome-extension://mnognblemdohipiboopjpbiodihcnlnj"],
+        "methods": ["GET", "PUT", "HEAD"],
+        "headers": ["content-type"]
+      },
+      "maxAgeSeconds": 3600
+    }
+  ]
+}
