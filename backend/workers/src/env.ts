@@ -2,8 +2,8 @@
 export interface Env {
   /** R2 bucket binding: used server-side for HEAD and DELETE (no credentials needed). */
   FILES: R2Bucket;
-  /** Per-user request limiter. Optional so local dev works without it. */
-  RATE_LIMITER?: RateLimit;
+  /** Per-user request limiter. Required: the API refuses to run without it. */
+  RATE_LIMITER: RateLimit;
 
   /** e.g. https://abcd.supabase.co */
   SUPABASE_URL: string;

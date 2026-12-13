@@ -1,5 +1,6 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { DevicePlatform } from '@quickdrop/shared';
+import { LIMITS } from '@quickdrop/validation';
 import { ApiError } from './errors.ts';
 import type { FileRepo, FileRow } from './ports.ts';
 
@@ -103,6 +104,11 @@ export function supabaseFileRepo(url: string, secretKey: string): FileRepo {
       if (error) dbError('deleteOwned', error);
     },
 
+    async tombstone(ownerId, id) {
+      const { error } = await db.from('files').update({ status: 'deleted' }).eq('id', id).eq('owner_id', ownerId);
+      if (error) dbError('tombstone', error);
+    },
+
     async dueForCleanup(limit, pendingGraceSeconds) {
       const { data, error } = await db.rpc('files_due_for_cleanup', {
         p_limit: limit,
@@ -114,7 +120,8 @@ export function supabaseFileRepo(url: string, secretKey: string): FileRepo {
 
     async deleteByIds(ids) {
       if (ids.length === 0) return;
-      const { error } = await db.from('files').delete().in('id', ids);
+      // RPC so the ids travel in the POST body, not a ~20 KB URL.
+      const { error } = await db.rpc('delete_files', { p_ids: ids });
       if (error) dbError('deleteByIds', error);
     },
 
@@ -124,8 +131,14 @@ export function supabaseFileRepo(url: string, secretKey: string): FileRepo {
         p_id: d.id,
         p_name: d.name,
         p_platform: d.platform,
+        p_max_devices: LIMITS.maxDevicesPerUser,
       });
-      if (error) dbError('registerDevice', error);
+      if (error) {
+        if (error.message === 'DEVICE_LIMIT_EXCEEDED') {
+          throw new ApiError('INVALID_REQUEST', `You can register at most ${LIMITS.maxDevicesPerUser} devices`);
+        }
+        dbError('registerDevice', error);
+      }
       const row = (data as DeviceRow[] | null)?.[0];
       if (!row) return null;
       return {

@@ -13,7 +13,11 @@ export interface TokenVerifier {
   verify(token: string): Promise<AuthUser>;
 }
 
-/** A files row as stored. Timestamps are kept as the exact strings Postgres returned (µs precision). */
+/**
+ * A files row as stored. Timestamps are kept as the exact strings Postgres returned (µs precision).
+ * `deleted` is an internal tombstone (never shown to clients): the bytes are gone but the row is
+ * kept, still counting toward quota, until its upload URL can no longer be used.
+ */
 export interface FileRow {
   id: string;
   owner_id: string;
@@ -21,7 +25,7 @@ export interface FileRow {
   name: string;
   mime_type: string;
   size_bytes: number;
-  status: FileStatus;
+  status: FileStatus | 'deleted';
   created_at: string;
   expires_at: string | null;
   uploaded_at: string | null;
@@ -48,15 +52,25 @@ export interface FileRepo {
   markReady(ownerId: string, id: string): Promise<FileRow | null>;
   listReady(ownerId: string, limit: number, before: ListCursor | null): Promise<FileRow[]>;
   deleteOwned(ownerId: string, id: string): Promise<void>;
-  /** Cleanup: expired rows and pending rows older than `pendingGraceSeconds`. */
+  /** Marks the row `deleted` (see FileRow). */
+  tombstone(ownerId: string, id: string): Promise<void>;
+  /** Cleanup: expired rows, plus pending/deleted rows older than `pendingGraceSeconds`. */
   dueForCleanup(limit: number, pendingGraceSeconds: number): Promise<Array<{ id: string; r2_key: string }>>;
   deleteByIds(ids: string[]): Promise<void>;
-  /** Returns null if the device id is already registered to another user. */
+  /**
+   * Returns null if the device id is already registered to another user.
+   * Throws ApiError('INVALID_REQUEST') if the user is at the device limit.
+   */
   registerDevice(ownerId: string, device: RegisterDeviceRequest): Promise<DeviceRecord | null>;
 }
 
 export interface ObjectStore {
-  presignPut(key: string, contentType: string, ttlSeconds: number): Promise<{ url: string; headers: Record<string, string> }>;
+  presignPut(
+    key: string,
+    contentType: string,
+    sizeBytes: number,
+    ttlSeconds: number,
+  ): Promise<{ url: string; headers: Record<string, string> }>;
   presignGet(
     key: string,
     opts: { contentType: string; contentDisposition: string; ttlSeconds: number },

@@ -22,6 +22,9 @@ beforeAll(async () => {
     if (url === `${ISSUER}/.well-known/jwks.json`) {
       return new Response(JSON.stringify({ keys: [jwk] }), { headers: { 'content-type': 'application/json' } });
     }
+    if (url === `https://down.supabase.co/auth/v1/.well-known/jwks.json`) {
+      return new Response('upstream error', { status: 503 });
+    }
     return new Response('not found', { status: 404 });
   });
 });
@@ -58,6 +61,15 @@ describe('supabaseTokenVerifier', () => {
   ])('rejects %s', async (_name, make) => {
     await expect(verifier.verify(await make())).rejects.toMatchObject({ code: 'UNAUTHORIZED' });
   });
+
+  it('treats an unreachable key endpoint as a server error, not a bad token', async () => {
+    // A fresh project URL so no keys are cached; its JWKS endpoint returns 503.
+    const down = supabaseTokenVerifier('https://down.supabase.co');
+    const t = await token({}, { iss: 'https://down.supabase.co/auth/v1' });
+    const err = await down.verify(t).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as { code?: string }).code).not.toBe('UNAUTHORIZED');
+  });
 });
 
 // ---- Presigned URLs (real SigV4 signing, no network) ----
@@ -72,11 +84,12 @@ describe('r2ObjectStore presigning', () => {
   const store = r2ObjectStore(env);
 
   it('signs PUT URLs with expiry and the content-type header', async () => {
-    const { url, headers } = await store.presignPut('user/file', 'image/png', 900);
+    const { url, headers } = await store.presignPut('user/file', 'image/png', 1234, 900);
     const u = new URL(url);
     expect(u.origin + u.pathname).toBe('https://acct123.r2.cloudflarestorage.com/quickdrop-files/user/file');
     expect(u.searchParams.get('X-Amz-Expires')).toBe('900');
-    expect(u.searchParams.get('X-Amz-SignedHeaders')).toBe('content-type;host');
+    // Size and type are part of the signature: a different body length or type is rejected by R2.
+    expect(u.searchParams.get('X-Amz-SignedHeaders')).toBe('content-length;content-type;host');
     expect(u.searchParams.get('X-Amz-Signature')).toMatch(/^[0-9a-f]{64}$/);
     expect(headers).toEqual({ 'content-type': 'image/png' });
   });

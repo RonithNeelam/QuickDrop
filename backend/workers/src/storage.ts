@@ -19,14 +19,21 @@ export function r2ObjectStore(env: Env): ObjectStore {
   const objectUrl = (key: string) => new URL(base + key.split('/').map(encodeURIComponent).join('/'));
 
   return {
-    async presignPut(key, contentType, ttlSeconds) {
+    async presignPut(key, contentType, sizeBytes, ttlSeconds) {
       const url = objectUrl(key);
       url.searchParams.set('X-Amz-Expires', String(ttlSeconds));
-      // allHeaders: sign Content-Type too (aws4fetch skips it by default), so the
-      // client must upload with exactly the type the Worker approved.
-      const signed = await aws.sign(new Request(url, { method: 'PUT', headers: { 'content-type': contentType } }), {
-        aws: { signQuery: true, allHeaders: true },
-      });
+      // allHeaders: sign Content-Type and Content-Length too (aws4fetch skips
+      // them by default), so the client must upload exactly the type and number
+      // of bytes the Worker approved and charged to quota.
+      const signed = await aws.sign(
+        new Request(url, {
+          method: 'PUT',
+          headers: { 'content-type': contentType, 'content-length': String(sizeBytes) },
+        }),
+        { aws: { signQuery: true, allHeaders: true } },
+      );
+      // Clients set Content-Length automatically from the body (browsers forbid
+      // setting it by hand), so only Content-Type is handed back.
       return { url: signed.url, headers: { 'content-type': contentType } };
     },
 

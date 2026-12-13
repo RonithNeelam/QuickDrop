@@ -7,6 +7,19 @@ import type { TokenVerifier } from './ports.ts';
 // the fetched keys and only refetches on an unknown `kid` (key rotation).
 const jwksByProject = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
 
+/** jose errors that mean "this token is bad", as opposed to "we couldn't check it". */
+const TOKEN_ERRORS = [
+  errors.JWTExpired,
+  errors.JWTClaimValidationFailed,
+  errors.JWTInvalid,
+  errors.JWSInvalid,
+  errors.JWSSignatureVerificationFailed,
+  errors.JWKSNoMatchingKey,
+  errors.JWKSMultipleMatchingKeys,
+  errors.JOSEAlgNotAllowed,
+  errors.JOSENotSupported,
+];
+
 /**
  * Verifies Supabase Auth access tokens locally against the project's public
  * signing keys (asymmetric JWT signing keys must be enabled in Supabase).
@@ -31,10 +44,12 @@ export function supabaseTokenVerifier(supabaseUrl: string): TokenVerifier {
           algorithms: ['ES256', 'RS256'],
         }));
       } catch (err) {
-        // Can't reach Supabase's key endpoint: a server problem, not a bad token.
-        // Surfacing it as 401 would make clients sign the user out.
-        if (err instanceof errors.JWKSTimeout) throw err;
-        if (err instanceof errors.JOSEError) throw new ApiError('UNAUTHORIZED', 'Invalid or expired token');
+        // Only problems with the token itself are a 401. Failures fetching or
+        // parsing Supabase's key set (timeouts, 5xx, bad JSON) are server
+        // problems: a 401 there would make every client sign its user out.
+        if (TOKEN_ERRORS.some((E) => err instanceof E)) {
+          throw new ApiError('UNAUTHORIZED', 'Invalid or expired token');
+        }
         throw err;
       }
 

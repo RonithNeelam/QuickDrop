@@ -75,9 +75,19 @@ describe('schema', () => {
     ]);
   });
 
-  it('adds files to the realtime publication', async () => {
+  it('keeps files OUT of the realtime publication (DELETE events bypass RLS)', async () => {
     const r = await db.query(`select 1 from pg_publication_tables where pubname = 'supabase_realtime' and tablename = 'files'`);
-    expect(r.rows).toHaveLength(1);
+    expect(r.rows).toHaveLength(0);
+  });
+
+  it('gives signed-in clients SELECT and nothing else', async () => {
+    const r = await db.query<{ privilege_type: string }>(
+      `select distinct privilege_type from information_schema.role_table_grants
+        where grantee = 'authenticated' and table_schema = 'public'`,
+    );
+    expect(r.rows.map((x) => x.privilege_type)).toEqual(['SELECT']);
+    const anon = await db.query(`select 1 from information_schema.role_table_grants where grantee = 'anon' and table_schema = 'public'`);
+    expect(anon.rows).toHaveLength(0);
   });
 });
 
@@ -106,6 +116,12 @@ describe('create_pending_file', () => {
     const f = await createPending(A, 900);
     await db.query(`update public.files set created_at = now() - interval '2 hours', expires_at = now() - interval '1 minute' where id = $1`, [f.id]);
     await expect(createPending(A, 900)).resolves.toBeTruthy();
+  });
+
+  it('counts tombstoned files toward quota until cleanup removes them', async () => {
+    const f = await createPending(A, 900);
+    await db.query(`update public.files set status = 'deleted' where id = $1`, [f.id]);
+    await expect(createPending(A, 200)).rejects.toThrow('QUOTA_BYTES_EXCEEDED');
   });
 
   it('counts never-expiring files toward quota', async () => {
@@ -141,10 +157,40 @@ describe('list_files', () => {
     const page2 = await db.query<{ id: string }>('select * from public.list_files($1, 2, $2, $3)', [A, last.created_at, last.id]);
     expect(page2.rows.map((r) => r.id)).toEqual([ids[0]]);
   });
+
+  it('pages correctly through rows with identical microsecond timestamps', async () => {
+    // Several rows share one created_at (µs precision): the id tie-breaker must
+    // keep every row exactly once. Cursor values are passed as text, exactly as
+    // the Worker does, never through a JS Date.
+    for (let i = 0; i < 5; i++) await createPending(A, 1, undefined, 1e9, 100);
+    await db.exec(`update public.files set status = 'ready', created_at = '2026-01-01T00:00:00.123456+00'`);
+    const seen: string[] = [];
+    let cursor: [string, string] | null = null;
+    for (let page = 0; page < 5; page++) {
+      const r: { rows: Array<{ id: string; c: string }> } = await db.query(
+        `select id, to_json(created_at)#>>'{}' as c from public.list_files($1, 2, $2::timestamptz, $3::uuid)`,
+        [A, cursor?.[0] ?? null, cursor?.[1] ?? null],
+      );
+      if (r.rows.length === 0) break;
+      seen.push(...r.rows.map((x) => x.id));
+      const last = r.rows.at(-1)!;
+      expect(last.c).toContain('.123456');
+      cursor = [last.c, last.id];
+    }
+    expect(seen).toHaveLength(5);
+    expect(new Set(seen).size).toBe(5);
+  });
+
+  it('does not clamp the page size below what the Worker asks for', async () => {
+    for (let i = 0; i < 102; i++) await createPending(A, 1, undefined, 1e9, 1000);
+    await db.exec(`update public.files set status = 'ready'`);
+    const r = await db.query('select * from public.list_files($1, 101)', [A]);
+    expect(r.rows).toHaveLength(101);
+  });
 });
 
 describe('files_due_for_cleanup', () => {
-  it('selects expired files and stale pending uploads only', async () => {
+  it('selects expired files, stale pending uploads and stale tombstones only', async () => {
     const fresh = await createPending(A);
     const expired = await createPending(A);
     await db.query(`update public.files set created_at = now() - interval '2 hours', expires_at = now() - interval '1 minute', status = 'ready' where id = $1`, [expired.id]);
@@ -153,26 +199,49 @@ describe('files_due_for_cleanup', () => {
     const neverReady = await createPending(A, 10, 'null');
     await db.query(`update public.files set status = 'ready', created_at = now() - interval '2 hours' where id = $1`, [neverReady.id]);
 
+    const staleTomb = await createPending(A, 10, 'null');
+    await db.query(`update public.files set status = 'deleted', created_at = now() - interval '2 hours' where id = $1`, [staleTomb.id]);
+    const freshTomb = await createPending(A, 10, 'null');
+    await db.query(`update public.files set status = 'deleted' where id = $1`, [freshTomb.id]);
+
     const r = await db.query<{ id: string }>(`select * from public.files_due_for_cleanup(100, interval '1 hour')`);
     const due = r.rows.map((x) => x.id).sort();
-    expect(due).toEqual([expired.id, stale.id].sort());
+    expect(due).toEqual([expired.id, stale.id, staleTomb.id].sort());
     expect(due).not.toContain(fresh.id);
+    expect(due).not.toContain(freshTomb.id);
+  });
+
+  it('delete_files removes exactly the given ids', async () => {
+    const a = await createPending(A);
+    const b = await createPending(A);
+    await db.query('select public.delete_files($1::uuid[])', [[a.id]]);
+    const r = await db.query<{ id: string }>('select id from public.files');
+    expect(r.rows.map((x) => x.id)).toEqual([b.id]);
   });
 });
 
 describe('register_device', () => {
   const dev = '33333333-3333-4333-8333-333333333333';
   it('inserts, then updates for the same owner', async () => {
-    const a = await db.query<{ name: string }>(`select * from public.register_device($1, $2, 'Mac', 'chrome')`, [A, dev]);
+    const a = await db.query<{ name: string }>(`select * from public.register_device($1, $2, 'Mac', 'chrome', 10)`, [A, dev]);
     expect(a.rows[0]!.name).toBe('Mac');
-    const b = await db.query<{ name: string }>(`select * from public.register_device($1, $2, 'MacBook', 'chrome')`, [A, dev]);
+    const b = await db.query<{ name: string }>(`select * from public.register_device($1, $2, 'MacBook', 'chrome', 10)`, [A, dev]);
     expect(b.rows[0]!.name).toBe('MacBook');
   });
 
   it('returns nothing when the id belongs to another user', async () => {
-    await db.query(`select * from public.register_device($1, $2, 'Mac', 'chrome')`, [A, dev]);
-    const r = await db.query(`select * from public.register_device($1, $2, 'Hijack', 'chrome')`, [B, dev]);
+    await db.query(`select * from public.register_device($1, $2, 'Mac', 'chrome', 10)`, [A, dev]);
+    const r = await db.query(`select * from public.register_device($1, $2, 'Hijack', 'chrome', 10)`, [B, dev]);
     expect(r.rows).toHaveLength(0);
+  });
+
+  it('enforces the per-user device limit for new devices only', async () => {
+    await db.query(`select * from public.register_device($1, $2, 'Mac', 'chrome', 1)`, [A, dev]);
+    await expect(
+      db.query(`select * from public.register_device($1, gen_random_uuid(), 'Phone', 'ios', 1)`, [A]),
+    ).rejects.toThrow('DEVICE_LIMIT_EXCEEDED');
+    // Re-registering an existing device is still allowed at the limit.
+    await expect(db.query(`select * from public.register_device($1, $2, 'Mac 2', 'chrome', 1)`, [A, dev])).resolves.toBeTruthy();
   });
 });
 
@@ -203,6 +272,7 @@ describe('row level security (as an authenticated client)', () => {
         db.query(`select public.create_pending_file($1, 'x', 'a/b', 1, null, 999999, 999)`, [A]),
       ).rejects.toThrow(/permission denied/);
       await expect(db.query(`select * from public.list_files($1, 10)`, [B])).rejects.toThrow(/permission denied/);
+      await expect(db.query(`select public.delete_files(array[gen_random_uuid()])`)).rejects.toThrow(/permission denied/);
     });
   });
 });

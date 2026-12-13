@@ -1,4 +1,5 @@
 import { Hono, type Context } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
 import type {
   CompleteUploadResponse,
@@ -22,12 +23,23 @@ import type { AuthUser, FileRow, ListCursor, Services } from './ports.ts';
 
 export const UPLOAD_URL_TTL_SECONDS = 15 * 60;
 export const DOWNLOAD_URL_TTL_SECONDS = 5 * 60;
+/** After this, a presigned upload URL is certainly dead (TTL plus clock-skew margin). */
+const UPLOAD_URL_DEAD_AFTER_MS = (UPLOAD_URL_TTL_SECONDS + 60) * 1000;
+/**
+ * /complete is refused this long after creation. It must stay well below the
+ * cleanup job's pending grace period, so cleanup never deletes a file that
+ * /complete has just reported as ready.
+ */
+export const COMPLETE_DEADLINE_MS = 20 * 60 * 1000;
+/** JSON bodies are tiny; reject anything bigger before parsing it. */
+const MAX_BODY_BYTES = 16 * 1024;
 const DEFAULT_PAGE_SIZE = 50;
 const MAX_PAGE_SIZE = 100;
 
 type AppEnv = { Bindings: Env; Variables: { svc: Services; user: AuthUser } };
 
 export function toFileRecord(row: FileRow): FileRecord {
+  if (row.status === 'deleted') throw new Error('tombstoned rows are never returned to clients');
   return {
     id: row.id,
     name: row.name,
@@ -44,6 +56,32 @@ function isExpired(row: FileRow, now: Date): boolean {
   return row.expires_at !== null && new Date(row.expires_at).getTime() <= now.getTime();
 }
 
+/** Whether someone could still PUT to this file's R2 key with its upload URL. */
+function uploadUrlMayBeLive(row: FileRow, now: Date): boolean {
+  return now.getTime() < Date.parse(row.created_at) + UPLOAD_URL_DEAD_AFTER_MS;
+}
+
+/**
+ * Removes a file's bytes. If its upload URL might still work, the row is kept as
+ * a `deleted` tombstone (still counting toward quota) so that a re-upload through
+ * the old URL can't create bytes nobody tracks; cleanup removes the key and row
+ * once the URL is dead. Otherwise the row is deleted right away.
+ * R2 first, then the row: if the row step fails, a retry is harmless, whereas the
+ * reverse order could orphan bytes forever.
+ */
+async function removeFile(svc: Services, row: FileRow): Promise<void> {
+  await svc.store.delete([row.r2_key]);
+  if (uploadUrlMayBeLive(row, svc.now())) await svc.files.tombstone(row.owner_id, row.id);
+  else await svc.files.deleteOwned(row.owner_id, row.id);
+}
+
+/** Looks up a file the user can see; tombstoned rows count as missing. */
+async function getVisible(svc: Services, ownerId: string, id: string): Promise<FileRow> {
+  const row = await svc.files.getOwned(ownerId, id);
+  if (!row || row.status === 'deleted') throw new ApiError('NOT_FOUND', 'File not found');
+  return row;
+}
+
 // Cursor = the (created_at, id) of the last row, base64url JSON. created_at is
 // kept as Postgres's exact string; a JS Date would drop microseconds and break
 // keyset ordering.
@@ -51,11 +89,15 @@ export function encodeCursor(c: ListCursor): string {
   return btoa(JSON.stringify([c.createdAt, c.id])).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+// Strict ISO-8601 as PostgREST emits it. Date.parse alone accepts strings
+// Postgres rejects (e.g. "1"), which would surface as a 500 instead of a 400.
+const PG_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/;
+
 export function decodeCursor(raw: string): ListCursor {
   try {
     const json = atob(raw.replace(/-/g, '+').replace(/_/g, '/'));
     const v: unknown = JSON.parse(json);
-    if (Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' && !Number.isNaN(Date.parse(v[0])) && isUuid(v[1])) {
+    if (Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' && PG_TIMESTAMP_RE.test(v[0]) && isUuid(v[1])) {
       return { createdAt: v[0], id: v[1] };
     }
   } catch {
@@ -115,6 +157,16 @@ export function createApp(makeServices: (env: Env) => Services) {
 
   app.get('/health', (c) => c.json({ ok: true }));
 
+  app.use(
+    '/v1/*',
+    bodyLimit({
+      maxSize: MAX_BODY_BYTES,
+      onError: () => {
+        throw new ApiError('INVALID_REQUEST', 'Request body too large');
+      },
+    }),
+  );
+
   // Everything under /v1 requires a signed-in user and is rate limited per user.
   app.use('/v1/*', async (c, next) => {
     const svc = makeServices(c.env);
@@ -123,10 +175,10 @@ export function createApp(makeServices: (env: Env) => Services) {
     if (!match) throw new ApiError('UNAUTHORIZED', 'Missing bearer token');
     const user = await svc.auth.verify(match[1]!);
 
-    if (c.env.RATE_LIMITER) {
-      const { success } = await c.env.RATE_LIMITER.limit({ key: user.id });
-      if (!success) throw new ApiError('RATE_LIMITED', 'Too many requests, slow down');
-    }
+    // Fail closed: a deploy without the limiter must not silently run unlimited.
+    if (!c.env.RATE_LIMITER) throw new Error('RATE_LIMITER binding is not configured');
+    const { success } = await c.env.RATE_LIMITER.limit({ key: user.id });
+    if (!success) throw new ApiError('RATE_LIMITED', 'Too many requests, slow down');
 
     c.set('svc', svc);
     c.set('user', user);
@@ -150,7 +202,7 @@ export function createApp(makeServices: (env: Env) => Services) {
       maxTotalBytes: LIMITS.maxTotalBytes,
       maxActiveFiles: LIMITS.maxActiveFiles,
     });
-    const upload = await svc.store.presignPut(row.r2_key, row.mime_type, UPLOAD_URL_TTL_SECONDS);
+    const upload = await svc.store.presignPut(row.r2_key, row.mime_type, row.size_bytes, UPLOAD_URL_TTL_SECONDS);
 
     const body: CreateUploadResponse = {
       file: toFileRecord(row),
@@ -165,17 +217,20 @@ export function createApp(makeServices: (env: Env) => Services) {
   app.post('/v1/files/:id/complete', async (c) => {
     const { svc, user } = { svc: c.get('svc'), user: c.get('user') };
     const id = fileIdParam(c);
-    const row = await svc.files.getOwned(user.id, id);
-    if (!row) throw new ApiError('NOT_FOUND', 'File not found');
+    const row = await getVisible(svc, user.id, id);
     if (row.status === 'ready') return c.json({ file: toFileRecord(row) } satisfies CompleteUploadResponse);
-    if (isExpired(row, svc.now())) throw new ApiError('FILE_EXPIRED', 'File has expired');
+    const now = svc.now();
+    if (isExpired(row, now)) throw new ApiError('FILE_EXPIRED', 'File has expired');
+    if (now.getTime() >= Date.parse(row.created_at) + COMPLETE_DEADLINE_MS) {
+      throw new ApiError('FILE_EXPIRED', 'Upload window has closed; start a new upload');
+    }
 
     const obj = await svc.store.head(row.r2_key);
     if (!obj) throw new ApiError('UPLOAD_INCOMPLETE', 'File has not been uploaded yet');
     if (obj.size !== row.size_bytes) {
-      // Don't keep bytes that weren't paid for in quota.
-      await svc.store.delete([row.r2_key]);
-      await svc.files.deleteOwned(user.id, id);
+      // Don't keep bytes that weren't paid for in quota. (Content-Length is
+      // signed into the upload URL, so this is a second line of defence.)
+      await removeFile(svc, row);
       throw new ApiError('SIZE_MISMATCH', `Uploaded ${obj.size} bytes but declared ${row.size_bytes}`);
     }
 
@@ -218,36 +273,33 @@ export function createApp(makeServices: (env: Env) => Services) {
     if (requested !== 'inline' && requested !== 'attachment') {
       throw new ApiError('INVALID_REQUEST', 'disposition must be inline or attachment');
     }
-    const row = await svc.files.getOwned(user.id, id);
-    if (!row) throw new ApiError('NOT_FOUND', 'File not found');
+    const row = await getVisible(svc, user.id, id);
     if (row.status !== 'ready') throw new ApiError('UPLOAD_INCOMPLETE', 'File upload has not finished');
     const now = svc.now();
     if (isExpired(row, now)) throw new ApiError('FILE_EXPIRED', 'File has expired');
 
     // Types that could run script in a browser are always downloaded, never rendered.
     const disposition: UrlDisposition = requested === 'inline' && isInlinePreviewable(row.mime_type) ? 'inline' : 'attachment';
+    // The link must not outlive the file itself.
+    const secondsLeft = row.expires_at === null ? Infinity : Math.floor((Date.parse(row.expires_at) - now.getTime()) / 1000);
+    const ttlSeconds = Math.max(1, Math.min(DOWNLOAD_URL_TTL_SECONDS, secondsLeft));
     const url = await svc.store.presignGet(row.r2_key, {
       contentType: row.mime_type,
       contentDisposition: contentDisposition(disposition, row.name),
-      ttlSeconds: DOWNLOAD_URL_TTL_SECONDS,
+      ttlSeconds,
     });
     const body: FileUrlResponse = {
       url,
       disposition,
-      expiresAt: new Date(now.getTime() + DOWNLOAD_URL_TTL_SECONDS * 1000).toISOString(),
+      expiresAt: new Date(now.getTime() + ttlSeconds * 1000).toISOString(),
     };
     return c.json(body);
   });
 
-  // Delete bytes first, then the row: if the row delete fails the user can retry
-  // (R2 delete is idempotent); the reverse order could orphan bytes forever.
   app.delete('/v1/files/:id', async (c) => {
     const { svc, user } = { svc: c.get('svc'), user: c.get('user') };
-    const id = fileIdParam(c);
-    const row = await svc.files.getOwned(user.id, id);
-    if (!row) throw new ApiError('NOT_FOUND', 'File not found');
-    await svc.store.delete([row.r2_key]);
-    await svc.files.deleteOwned(user.id, id);
+    const row = await getVisible(svc, user.id, fileIdParam(c));
+    await removeFile(svc, row);
     return c.body(null, 204);
   });
 

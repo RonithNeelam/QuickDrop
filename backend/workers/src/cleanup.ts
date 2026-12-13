@@ -5,11 +5,14 @@ export interface CleanupOptions {
   batchSize: number;
   /** Cap per run so one invocation stays well inside Worker time limits. */
   maxBatches: number;
-  /** Pending uploads older than this are abandoned (upload URLs last 15 min). */
+  /**
+   * Pending uploads and tombstones older than this are removed. Must exceed the
+   * upload URL lifetime (15 min) and /complete's deadline (20 min).
+   */
   pendingGraceSeconds: number;
 }
 
-export const DEFAULT_CLEANUP: CleanupOptions = { batchSize: 500, maxBatches: 20, pendingGraceSeconds: 60 * 60 };
+export const DEFAULT_CLEANUP: CleanupOptions = { batchSize: 500, maxBatches: 20, pendingGraceSeconds: 30 * 60 };
 
 export interface CleanupResult {
   deleted: number;

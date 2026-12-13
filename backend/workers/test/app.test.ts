@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { LIMITS } from '@quickdrop/validation';
 import { contentDisposition, createApp, decodeCursor, encodeCursor } from '../src/app.ts';
+import { runCleanup } from '../src/cleanup.ts';
 import { ApiError } from '../src/errors.ts';
 import { makeFakeServices, TEST_ENV, USER_A } from './fakes.ts';
 
@@ -54,9 +55,21 @@ describe('auth', () => {
   });
 
   it('returns 429 when the rate limiter says no', async () => {
-    const env = { ...TEST_ENV, RATE_LIMITER: { limit: async () => ({ success: false }) } } as typeof TEST_ENV;
+    const env = { ...TEST_ENV, RATE_LIMITER: { limit: async () => ({ success: false }) } } as unknown as typeof TEST_ENV;
     const res = await app.request('/v1/files', { headers: { authorization: 'Bearer token-a' } }, env);
     expect(res.status).toBe(429);
+  });
+
+  it('fails closed when the rate limiter binding is missing', async () => {
+    const env = { ...TEST_ENV, RATE_LIMITER: undefined } as unknown as typeof TEST_ENV;
+    const res = await app.request('/v1/files', { headers: { authorization: 'Bearer token-a' } }, env);
+    expect(res.status).toBe(500);
+  });
+
+  it('rejects oversized request bodies before parsing', async () => {
+    const res = await call('POST', '/v1/files', { body: { ...upload, name: 'x'.repeat(20_000) } });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as any).error.message).toMatch(/too large/);
   });
 });
 
@@ -84,6 +97,7 @@ describe('POST /v1/files', () => {
     expect(body.file).toMatchObject({ name: 'shot.png', mimeType: 'image/png', sizeBytes: 100, status: 'pending' });
     expect(body.file.expiresAt).toBe('2026-06-01T13:00:00.000Z');
     expect(body.uploadUrl).toContain(`${USER_A}/${body.file.id}`);
+    expect(body.uploadUrl).toContain('size=100'); // upload URL is bound to the declared size
     expect(body.uploadHeaders).toEqual({ 'content-type': 'image/png' });
   });
 
@@ -124,7 +138,7 @@ describe('POST /v1/files/:id/complete', () => {
     expect(((await again.json()) as any).file.status).toBe('ready');
   });
 
-  it('deletes the object and row on size mismatch', async () => {
+  it('deletes the object and tombstones the row on size mismatch', async () => {
     const id = await create();
     const key = f.files.rows.get(id)!.r2_key;
     f.store.objects.set(key, 999);
@@ -132,7 +146,17 @@ describe('POST /v1/files/:id/complete', () => {
     expect(res.status).toBe(400);
     expect(await errorCode(res)).toBe('SIZE_MISMATCH');
     expect(f.store.objects.has(key)).toBe(false);
-    expect(f.files.rows.has(id)).toBe(false);
+    // Upload URL is still live, so the row stays (counting toward quota) until cleanup.
+    expect(f.files.rows.get(id)?.status).toBe('deleted');
+    expect((await call('POST', `/v1/files/${id}/complete`)).status).toBe(404);
+  });
+
+  it('refuses /complete after the upload window closes', async () => {
+    const id = await create();
+    f.store.objects.set(f.files.rows.get(id)!.r2_key, 100);
+    f.clock.t = new Date(f.clock.t.getTime() + 21 * 60 * 1000);
+    const res = await call('POST', `/v1/files/${id}/complete`, {});
+    expect(res.status).toBe(410);
   });
 
   it("returns 404 for another user's file and for non-UUID ids", async () => {
@@ -142,9 +166,9 @@ describe('POST /v1/files/:id/complete', () => {
   });
 
   it('rejects completing an expired upload', async () => {
-    const id = await create();
+    const id = (await (await call('POST', '/v1/files', { body: { ...upload, expiry: '15m' } })).json() as any).file.id;
     f.store.objects.set(f.files.rows.get(id)!.r2_key, 100);
-    f.clock.t = new Date(f.clock.t.getTime() + 2 * 60 * 60 * 1000);
+    f.clock.t = new Date(f.clock.t.getTime() + 16 * 60 * 1000);
     expect(await errorCode(await call('POST', `/v1/files/${id}/complete`))).toBe('FILE_EXPIRED');
   });
 });
@@ -170,8 +194,22 @@ describe('GET /v1/files', () => {
     expect((await call('GET', `/v1/files?limit=${limit}`)).status).toBe(400);
   });
 
-  it('rejects a malformed cursor', async () => {
-    expect(await errorCode(await call('GET', '/v1/files?cursor=garbage'))).toBe('INVALID_REQUEST');
+  it('returns a next page at the maximum page size', async () => {
+    f.svc.files.listReady = async (_o, limit) =>
+      Array.from({ length: limit }, (_, i) => ({ ...f.files.rows.values().next().value!, id: `${i}` }));
+    await call('POST', '/v1/files', { body: upload }); // seed one row for the template
+    const body = (await (await call('GET', '/v1/files?limit=100')).json()) as any;
+    expect(body.files).toHaveLength(100);
+    expect(body.nextCursor).not.toBeNull();
+  });
+
+  it.each([
+    'garbage',
+    encodeCursor({ createdAt: '1', id: USER_A }),
+    encodeCursor({ createdAt: 'foo 5', id: USER_A }),
+    encodeCursor({ createdAt: '2026-06-01T12:00:00Z', id: 'nope' }),
+  ])('rejects malformed cursor %s', async (cursor) => {
+    expect(await errorCode(await call('GET', `/v1/files?cursor=${cursor}`))).toBe('INVALID_REQUEST');
   });
 });
 
@@ -187,6 +225,14 @@ describe('GET /v1/files/:id/url', () => {
     const id = await uploadFile({ name: 'page.html', mimeType: 'text/html' });
     const body = (await (await call('GET', `/v1/files/${id}/url?disposition=inline`)).json()) as any;
     expect(body.disposition).toBe('attachment');
+  });
+
+  it('never issues a link that outlives the file', async () => {
+    const id = await uploadFile({ expiry: '15m' });
+    f.clock.t = new Date(f.clock.t.getTime() + 14 * 60 * 1000 + 30 * 1000); // 30 s left
+    const body = (await (await call('GET', `/v1/files/${id}/url`)).json()) as any;
+    expect(body.url).toContain('ttl=30');
+    expect(body.expiresAt).toBe('2026-06-01T12:15:00.000Z');
   });
 
   it('honours an explicit attachment request', async () => {
@@ -209,11 +255,31 @@ describe('GET /v1/files/:id/url', () => {
 });
 
 describe('DELETE /v1/files/:id', () => {
-  it('deletes the object and the row', async () => {
+  it('right after upload: deletes the bytes but keeps a tombstone while the upload URL lives', async () => {
     const id = await uploadFile();
     const key = f.files.rows.get(id)!.r2_key;
-    const res = await call('DELETE', `/v1/files/${id}`);
-    expect(res.status).toBe(204);
+    expect((await call('DELETE', `/v1/files/${id}`)).status).toBe(204);
+    expect(f.store.objects.has(key)).toBe(false);
+    expect(f.files.rows.get(id)?.status).toBe('deleted');
+
+    // Hidden from the user everywhere...
+    expect((await call('DELETE', `/v1/files/${id}`)).status).toBe(404);
+    expect((await call('GET', `/v1/files/${id}/url`)).status).toBe(404);
+    expect(((await (await call('GET', '/v1/files')).json()) as any).files).toHaveLength(0);
+
+    // ...and a re-PUT through the old URL is still tracked, so cleanup removes it.
+    f.store.objects.set(key, 100);
+    f.clock.t = new Date(f.clock.t.getTime() + 31 * 60 * 1000);
+    await runCleanup(f.svc);
+    expect(f.store.objects.has(key)).toBe(false);
+    expect(f.files.rows.has(id)).toBe(false);
+  });
+
+  it('after the upload URL is dead: deletes the bytes and the row', async () => {
+    const id = await uploadFile({ expiry: '7d' });
+    const key = f.files.rows.get(id)!.r2_key;
+    f.clock.t = new Date(f.clock.t.getTime() + 17 * 60 * 1000);
+    expect((await call('DELETE', `/v1/files/${id}`)).status).toBe(204);
     expect(f.store.objects.has(key)).toBe(false);
     expect(f.files.rows.has(id)).toBe(false);
   });
@@ -239,6 +305,14 @@ describe('POST /v1/devices', () => {
     expect((await call('POST', '/v1/devices', { body: dev })).status).toBe(200);
     const again = (await (await call('POST', '/v1/devices', { body: { ...dev, name: 'Home Mac' } })).json()) as any;
     expect(again.name).toBe('Home Mac');
+  });
+
+  it('caps devices per user', async () => {
+    for (let i = 0; i < 10; i++) {
+      const id = `cccccccc-cccc-4ccc-8ccc-${String(i).padStart(12, '0')}`;
+      expect((await call('POST', '/v1/devices', { body: { ...dev, id } })).status).toBe(200);
+    }
+    expect((await call('POST', '/v1/devices', { body: dev })).status).toBe(400);
   });
 
   it("can't take over another user's device id", async () => {

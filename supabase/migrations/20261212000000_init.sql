@@ -1,8 +1,8 @@
 -- QuickDrop initial schema.
 --
 -- Access model:
---   * Clients read their own rows directly (Supabase Realtime needs this) and RLS
---     limits them to owner_id = auth.uid(). Clients get NO write access.
+--   * Clients may read their own rows directly (RLS limits them to
+--     owner_id = auth.uid()). Clients get NO write access.
 --   * Every write goes through the Cloudflare Worker, which connects with the
 --     secret (service_role) key, re-checks ownership, and calls the functions
 --     below. Those functions are not executable by anon/authenticated.
@@ -44,7 +44,10 @@ create trigger on_auth_user_created
 -- ---------------------------------------------------------------------------
 -- files: metadata for every uploaded file.
 -- ---------------------------------------------------------------------------
-create type public.file_status as enum ('pending', 'ready');
+-- pending: upload URL issued, bytes not confirmed. ready: visible in the inbox.
+-- deleted: tombstone. Bytes are gone but the upload URL may still work, so the
+-- row is kept (and still counts toward quota) until cleanup removes it.
+create type public.file_status as enum ('pending', 'ready', 'deleted');
 
 create table public.files (
   id          uuid primary key,
@@ -65,7 +68,7 @@ create table public.files (
 create index files_owner_created_idx on public.files (owner_id, created_at desc, id desc);
 -- Cleanup: expired files, and pending uploads that were never finished.
 create index files_expires_idx on public.files (expires_at) where expires_at is not null;
-create index files_pending_idx on public.files (created_at) where status = 'pending';
+create index files_pending_idx on public.files (created_at) where status in ('pending', 'deleted');
 
 alter table public.files enable row level security;
 
@@ -163,11 +166,11 @@ as $$
      and (expires_at is null or expires_at > now())
      and (p_before_created is null or (created_at, id) < (p_before_created, p_before_id))
    order by created_at desc, id desc
-   limit least(greatest(p_limit, 1), 100);
+   limit least(greatest(p_limit, 1), 1000);
 $$;
 
--- Rows the cleanup job should remove: expired files, plus pending uploads older
--- than the grace period (the presigned upload URL has long expired by then).
+-- Rows the cleanup job should remove: expired files, plus pending uploads and
+-- tombstones older than the grace period (their upload URLs are dead by then).
 create function public.files_due_for_cleanup(p_limit integer, p_pending_grace interval)
 returns table (id uuid, r2_key text)
 language sql
@@ -177,51 +180,69 @@ as $$
   select f.id, f.r2_key
     from public.files f
    where f.expires_at <= now()
-      or (f.status = 'pending' and f.created_at < now() - p_pending_grace)
-   order by f.expires_at nulls last
+      or (f.status in ('pending', 'deleted') and f.created_at < now() - p_pending_grace)
    limit p_limit;
 $$;
 
--- Insert-or-touch a device. Returns no row if the id belongs to another user.
-create function public.register_device(
-  p_owner    uuid,
-  p_id       uuid,
-  p_name     text,
-  p_platform text
-)
-returns setof public.devices
+-- Bulk delete for cleanup. Ids go in the request body; a .in() filter would put
+-- hundreds of UUIDs in the URL and hit gateway URL-length limits.
+create function public.delete_files(p_ids uuid[])
+returns void
 language sql
 set search_path = ''
 as $$
-  insert into public.devices as d (id, owner_id, name, platform)
-  values (p_id, p_owner, p_name, p_platform)
-  on conflict (id) do update
-    set name = excluded.name, platform = excluded.platform, last_seen_at = now()
-    where d.owner_id = excluded.owner_id
-  returning d.*;
+  delete from public.files where id = any (p_ids);
+$$;
+
+-- Insert-or-touch a device. Returns no row if the id belongs to another user.
+-- Raises DEVICE_LIMIT_EXCEEDED when adding a new device past p_max_devices.
+create function public.register_device(
+  p_owner       uuid,
+  p_id          uuid,
+  p_name        text,
+  p_platform    text,
+  p_max_devices integer
+)
+returns setof public.devices
+language plpgsql
+set search_path = ''
+as $$
+begin
+  perform pg_advisory_xact_lock(hashtextextended('devices:' || p_owner::text, 0));
+
+  if not exists (select 1 from public.devices where id = p_id)
+     and (select count(*) from public.devices where owner_id = p_owner) >= p_max_devices then
+    raise exception 'DEVICE_LIMIT_EXCEEDED' using errcode = 'P0001';
+  end if;
+
+  return query
+    insert into public.devices as d (id, owner_id, name, platform)
+    values (p_id, p_owner, p_name, p_platform)
+    on conflict (id) do update
+      set name = excluded.name, platform = excluded.platform, last_seen_at = now()
+      where d.owner_id = excluded.owner_id
+    returning d.*;
+end;
 $$;
 
 -- Functions are executable by PUBLIC by default; only the Worker (service_role) may call these.
 revoke execute on function public.create_pending_file(uuid, text, text, bigint, timestamptz, bigint, integer) from public, anon, authenticated;
 revoke execute on function public.list_files(uuid, integer, timestamptz, uuid) from public, anon, authenticated;
 revoke execute on function public.files_due_for_cleanup(integer, interval) from public, anon, authenticated;
-revoke execute on function public.register_device(uuid, uuid, text, text) from public, anon, authenticated;
+revoke execute on function public.delete_files(uuid[]) from public, anon, authenticated;
+revoke execute on function public.register_device(uuid, uuid, text, text, integer) from public, anon, authenticated;
 grant execute on function public.create_pending_file(uuid, text, text, bigint, timestamptz, bigint, integer) to service_role;
 grant execute on function public.list_files(uuid, integer, timestamptz, uuid) to service_role;
 grant execute on function public.files_due_for_cleanup(integer, interval) to service_role;
-grant execute on function public.register_device(uuid, uuid, text, text) to service_role;
+grant execute on function public.delete_files(uuid[]) to service_role;
+grant execute on function public.register_device(uuid, uuid, text, text, integer) to service_role;
 
--- Clients may only read (RLS narrows that to their own rows).
-revoke insert, update, delete, truncate on public.profiles, public.files, public.devices from anon, authenticated;
-revoke all on public.profiles, public.files, public.devices from anon;
+-- Clients may only read (RLS narrows that to their own rows). Supabase grants
+-- everything by default, so reset to exactly SELECT for signed-in users.
+revoke all on public.profiles, public.files, public.devices from anon, authenticated;
+grant select on public.profiles, public.files, public.devices to authenticated;
 
--- ---------------------------------------------------------------------------
--- Realtime: push inserts/updates/deletes on files to the owner's open devices.
--- ---------------------------------------------------------------------------
-do $$
-begin
-  if exists (select 1 from pg_publication where pubname = 'supabase_realtime') then
-    alter publication supabase_realtime add table public.files;
-  end if;
-end;
-$$;
+-- Realtime: deliberately NOT enabled on files yet. Supabase Realtime does not
+-- apply RLS to DELETE events, so adding files to the supabase_realtime
+-- publication would leak other users' file ids. Sync (Phase 6) will use a
+-- private per-user Broadcast channel instead.

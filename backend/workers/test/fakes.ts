@@ -1,5 +1,6 @@
 // In-memory stand-ins for Supabase, R2 and JWT verification, used by route tests.
 import type { DeviceRecord } from '@quickdrop/shared';
+import { LIMITS } from '@quickdrop/validation';
 import type { Env } from '../src/env.ts';
 import { ApiError } from '../src/errors.ts';
 import type { FileRepo, FileRow, ObjectStore, Services } from '../src/ports.ts';
@@ -8,7 +9,10 @@ export const USER_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 export const USER_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 export const TOKENS: Record<string, string> = { 'token-a': USER_A, 'token-b': USER_B };
 
-export const TEST_ENV = { ALLOWED_ORIGINS: 'chrome-extension://abc' } as Env;
+export const TEST_ENV = {
+  ALLOWED_ORIGINS: 'chrome-extension://abc',
+  RATE_LIMITER: { limit: async () => ({ success: true }) },
+} as unknown as Env;
 
 export class FakeRepo implements FileRepo {
   rows = new Map<string, FileRow>();
@@ -59,16 +63,23 @@ export class FakeRepo implements FileRepo {
   }
 
   async listReady(ownerId: string, limit: number, before: { createdAt: string; id: string } | null) {
+    // Same ordering and keyset predicate as list_files: (created_at, id) descending.
+    const key = (r: { created_at: string; id: string }) => `${r.created_at}|${r.id}`;
     return [...this.rows.values()]
       .filter((r) => r.owner_id === ownerId && r.status === 'ready')
       .filter((r) => r.expires_at === null || new Date(r.expires_at) > this.now())
-      .sort((a, b) => (a.created_at < b.created_at ? 1 : -1))
-      .filter((r) => !before || r.created_at < before.createdAt)
+      .sort((a, b) => (key(a) < key(b) ? 1 : -1))
+      .filter((r) => !before || key(r) < key({ created_at: before.createdAt, id: before.id }))
       .slice(0, limit);
   }
 
   async deleteOwned(ownerId: string, id: string) {
     if (this.rows.get(id)?.owner_id === ownerId) this.rows.delete(id);
+  }
+
+  async tombstone(ownerId: string, id: string) {
+    const r = this.rows.get(id);
+    if (r && r.owner_id === ownerId) r.status = 'deleted';
   }
 
   async dueForCleanup(limit: number, graceSeconds: number) {
@@ -77,7 +88,7 @@ export class FakeRepo implements FileRepo {
       .filter(
         (r) =>
           (r.expires_at !== null && new Date(r.expires_at).getTime() <= now) ||
-          (r.status === 'pending' && new Date(r.created_at.slice(0, 23) + 'Z').getTime() < now - graceSeconds * 1000),
+          ((r.status === 'pending' || r.status === 'deleted') && new Date(r.created_at.slice(0, 23) + 'Z').getTime() < now - graceSeconds * 1000),
       )
       .slice(0, limit)
       .map((r) => ({ id: r.id, r2_key: r.r2_key }));
@@ -91,6 +102,9 @@ export class FakeRepo implements FileRepo {
   async registerDevice(ownerId: string, d: { id: string; name: string; platform: DeviceRecord['platform'] }) {
     const existing = this.devices.get(d.id);
     if (existing && existing.owner !== ownerId) return null;
+    if (!existing && [...this.devices.values()].filter((x) => x.owner === ownerId).length >= LIMITS.maxDevicesPerUser) {
+      throw new ApiError('INVALID_REQUEST', 'device limit');
+    }
     const now = this.now().toISOString();
     const rec = { id: d.id, name: d.name, platform: d.platform, createdAt: existing?.createdAt ?? now, lastSeenAt: now, owner: ownerId };
     this.devices.set(d.id, rec);
@@ -104,11 +118,11 @@ export class FakeStore implements ObjectStore {
   deleted: string[][] = [];
   failDelete = false;
 
-  async presignPut(key: string, contentType: string, ttl: number) {
-    return { url: `https://r2.test/${key}?put&ttl=${ttl}`, headers: { 'content-type': contentType } };
+  async presignPut(key: string, contentType: string, size: number, ttl: number) {
+    return { url: `https://r2.test/${key}?put&size=${size}&ttl=${ttl}`, headers: { 'content-type': contentType } };
   }
   async presignGet(key: string, o: { contentType: string; contentDisposition: string; ttlSeconds: number }) {
-    return `https://r2.test/${key}?get&ct=${encodeURIComponent(o.contentType)}&cd=${encodeURIComponent(o.contentDisposition)}`;
+    return `https://r2.test/${key}?get&ttl=${o.ttlSeconds}&ct=${encodeURIComponent(o.contentType)}&cd=${encodeURIComponent(o.contentDisposition)}`;
   }
   async head(key: string) {
     const size = this.objects.get(key);
