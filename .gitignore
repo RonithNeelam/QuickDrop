@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.output/
+.wxt/
+.expo/
+.wrangler/
+.turbo/
+*.tsbuildinfo
+.DS_Store
+
+# secrets — never commit
+.env
+.env.*
+!.env.example
+.dev.vars
+*.pem

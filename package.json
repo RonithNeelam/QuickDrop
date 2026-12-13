@@ -1,0 +1,8 @@
+{
+  "name": "quickdrop",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Temporary cross-device file inbox: Chrome extension + mobile app",
+  "packageManager": "pnpm@10.0.0",
+  "engines": { "node": ">=20" }
+}

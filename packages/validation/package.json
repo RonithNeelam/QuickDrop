@@ -1,0 +1,6 @@
+{
+  "name": "@quickdrop/validation",
+  "version": "0.0.0",
+  "private": true,
+  "description": "File validation rules shared across clients and backend"
+}
