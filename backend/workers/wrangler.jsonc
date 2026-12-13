@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "quickdrop-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "observability": { "enabled": true },
+
+  // R2 bucket holding file bytes. Create it with: pnpm wrangler r2 bucket create quickdrop-files
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "quickdrop-files" }],
+
+  // Per-user limit: 120 API calls per minute per Cloudflare location.
+  "ratelimits": [{ "name": "RATE_LIMITER", "namespace_id": "1001", "simple": { "limit": 120, "period": 60 } }],
+
+  // Cleanup of expired files and abandoned uploads every 5 minutes.
+  "triggers": { "crons": ["*/5 * * * *"] },
+
+  // Non-secret config. Secrets (SUPABASE_SECRET_KEY, R2_ACCESS_KEY_ID,
+  // R2_SECRET_ACCESS_KEY) are set with `wrangler secret put` / .dev.vars.
+  "vars": {
+    "SUPABASE_URL": "https://YOUR-PROJECT-REF.supabase.co",
+    "R2_ACCOUNT_ID": "YOUR-CLOUDFLARE-ACCOUNT-ID",
+    "R2_BUCKET_NAME": "quickdrop-files",
+    "ALLOWED_ORIGINS": ""
+  }
+}

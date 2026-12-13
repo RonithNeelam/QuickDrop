@@ -4,12 +4,13 @@
 // selection, RLS, and that clients can't call Worker-only functions.
 
 import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PGlite } from '@electric-sql/pglite';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 const MIGRATION = readFileSync(
-  fileURLToPath(new URL('../../../supabase/migrations/20261212000000_init.sql', import.meta.url)),
+  resolve(dirname(fileURLToPath(import.meta.url)), '../../../supabase/migrations/20261212000000_init.sql'),
   'utf8',
 );
 
