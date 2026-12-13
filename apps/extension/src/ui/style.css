@@ -1,0 +1,26 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light dark;
+}
+
+body {
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+/* Popup size: Chrome sizes the popup to the content, up to 800x600. */
+body.popup {
+  width: 380px;
+  height: 560px;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body.page {
+  min-height: 100vh;
+}
