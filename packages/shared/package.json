@@ -2,5 +2,8 @@
   "name": "@quickdrop/shared",
   "version": "0.0.0",
   "private": true,
-  "description": "Shared TypeScript types"
+  "description": "Shared TypeScript types",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": { "typecheck": "tsc -p ." }
 }

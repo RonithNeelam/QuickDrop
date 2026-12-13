@@ -3,6 +3,17 @@
   "version": "0.0.0",
   "private": true,
   "description": "Temporary cross-device file inbox: Chrome extension + mobile app",
-  "packageManager": "pnpm@10.0.0",
-  "engines": { "node": ">=20" }
+  "type": "module",
+  "packageManager": "pnpm@12.29.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "typecheck": "pnpm -r --if-present typecheck",
+    "test": "pnpm -r --if-present test"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
 }

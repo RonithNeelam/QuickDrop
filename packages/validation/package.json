@@ -2,5 +2,9 @@
   "name": "@quickdrop/validation",
   "version": "0.0.0",
   "private": true,
-  "description": "File validation rules shared across clients and backend"
+  "description": "File validation rules shared across clients and backend",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": { "typecheck": "tsc -p .", "test": "vitest run" },
+  "dependencies": { "@quickdrop/shared": "workspace:*" }
 }

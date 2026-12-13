@@ -2,5 +2,25 @@
   "name": "@quickdrop/workers",
   "version": "0.0.0",
   "private": true,
-  "description": "Cloudflare Workers API"
+  "description": "Cloudflare Workers API",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc -p .",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@quickdrop/shared": "workspace:*",
+    "@quickdrop/validation": "workspace:*",
+    "@supabase/supabase-js": "^2.120.0",
+    "aws4fetch": "^1.0.20",
+    "hono": "^5.0.1",
+    "jose": "^6.3.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261210.1",
+    "@electric-sql/pglite": "^0.6.3",
+    "wrangler": "^4.173.1"
+  }
 }
