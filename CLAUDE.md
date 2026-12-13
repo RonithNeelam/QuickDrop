@@ -23,10 +23,12 @@ Temporary cross-device file inbox: Chrome extension + mobile app share one inbox
 
 ## Environments
 - Supabase project `frhlfisnyxmbtplbthra` (us-east-1, free). Migration 20261212000000 applied manually via SQL Editor 2026-12-12. GitHub integration linked but "Deploy to production" OFF: new migrations must be applied deliberately.
+- Cloudflare account `74ae695f30f44861847e2ddea3934719`, R2 bucket `quickdrop-files` (ENAM), Worker `quickdrop-api` deployed at https://quickdrop-api.neelamronith29.workers.dev (2026-12-12). Deploy: `npx wrangler deploy --secrets-file .dev.vars` from `backend/workers`.
+- Live e2e: `corepack pnpm e2e` in `backend/workers` (needs `wrangler dev` or `API_BASE`); creates and deletes a throwaway user. 32/32 passed local + deployed.
 - Publishable key (public): `sb_publishable_sp-QC-Noi3q-EezB7fELsg_VS0RB638`. Secret key lives only in `backend/workers/.dev.vars` / wrangler secrets, never in chat or repo.
 
 ## Open problems
-- Worker not deployed (Cloudflare not set up yet); live R2 enforcement of signed Content-Length unverified.
+- Bucket CORS + `ALLOWED_ORIGINS` not set (needs the extension id).
 - No orphan sweep (R2 keys without rows, e.g. after user deletion in Supabase).
 - Account deletion endpoint, thumbnails, sync, share links: not built.
 

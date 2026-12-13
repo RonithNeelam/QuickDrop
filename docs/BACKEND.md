@@ -322,7 +322,29 @@ cd packages/validation && npx vitest run
 cd backend/workers && npx vitest run && npx tsc -p . && npx tsc -p test
 ```
 
-**Not tested yet (needs your accounts):** real calls to Supabase's REST API and to R2. These get checked once the project is deployed to a dev environment. The most important live check is **that R2 rejects an upload whose size differs from the signed `Content-Length`**. The code signs it correctly (tested), but R2's enforcement can only be confirmed against a real bucket.
+### 8.1 Live end-to-end test — `backend/workers/scripts/e2e.mjs`
+
+This runs against a real Worker, the real Supabase project and the real R2 bucket:
+```bash
+cd backend/workers
+npx wrangler dev                      # in one terminal, then:
+corepack pnpm e2e                     # local Worker on :8787
+API_BASE=https://quickdrop-api.neelamronith29.workers.dev corepack pnpm e2e   # deployed Worker
+```
+- It reads secrets from `.dev.vars` and never prints them.
+- It creates a throwaway, pre-confirmed user through the Supabase admin API (no email is sent) and deletes that user at the end, even if a check fails.
+
+The 32 checks:
+- **Sign-up and sign-in:** the sign-up trigger makes a profile; tokens are ES256.
+- **Auth:** 401 without a token or with a bad one.
+- **Database lockdown:** a signed-in client cannot write to tables or call Worker functions directly.
+- **Upload flow:** pending → complete fails before upload → PUT → ready → listed.
+- **R2 enforces the signature:** an upload that is larger, smaller or a different type than declared gets **403 from R2 itself**, and so does a tampered download URL.
+- **Downloads:** the preview returns the exact bytes with the right type and UTF-8 filename; attachment mode works; HTML is forced to download.
+- **Devices:** registration works.
+- **Delete:** the file disappears, the old URLs stop working, a tombstone row stays, and nothing is left in R2.
+
+Results on 2026-12-12: **32/32 passed against `wrangler dev`, and 32/32 against the deployed Worker.**
 
 ---
 
@@ -362,8 +384,6 @@ After the first version, two independent reviewers (correctness and security) we
 
 ## 11. Setup: what you need to do
 
-These steps need your accounts, so I can't do them for you.
-
 ### A. Supabase ✅ done (2026-12-12)
 
 | Value | |
@@ -397,31 +417,32 @@ The original setup steps, kept for reference:
    - **Project URL** (`https://xxxx.supabase.co`): not secret
    - **Publishable key** (`sb_publishable_…`): not secret; the apps use it for login
 
-### B. Cloudflare
-1. Create an account at [dash.cloudflare.com](https://dash.cloudflare.com) and enable **R2**. It asks for a payment method even on the free tier.
-2. Create a bucket named **`quickdrop-files`**.
-3. **R2 → Manage API tokens:** create a token with **Object Read & Write** limited to that bucket.
-4. Add a CORS rule to the bucket that allows `PUT` and `GET` from your extension's origin. I'll give you the exact rule once the extension has an id.
-5. Send me your **Account ID**. It's not secret and appears on the R2 overview page.
+### B. Cloudflare ✅ done (2026-12-12)
 
-### C. Secrets: don't paste these in chat
-Put these in `backend/workers/.dev.vars` yourself (copy `.dev.vars.example`; git ignores the file):
-```bash
-SUPABASE_SECRET_KEY=sb_secret_...       # Supabase → Project Settings → API Keys → Secret key
-R2_ACCESS_KEY_ID=...                    # from the R2 API token
-R2_SECRET_ACCESS_KEY=...                # from the R2 API token
-```
-For the deployed Worker, run these yourself. Each one prompts for the value:
-```bash
-cd backend/workers
-npx wrangler login
-npx wrangler secret put SUPABASE_SECRET_KEY
-npx wrangler secret put R2_ACCESS_KEY_ID
-npx wrangler secret put R2_SECRET_ACCESS_KEY
-```
+| Value | |
+|---|---|
+| Account ID | `74ae695f30f44861847e2ddea3934719` (in `wrangler.jsonc`, not secret) |
+| R2 bucket | `quickdrop-files`, location hint ENAM (near Supabase us-east-1), Standard storage class |
+| R2 API token | `quickdrop-worker`, an Account API token with **Object Read & Write** on `quickdrop-files` only. It gives the Worker the keys it signs upload/download URLs with. |
+| Worker | `quickdrop-api` at **https://quickdrop-api.neelamronith29.workers.dev** |
+| Cron | `*/5 * * * *` (cleanup) |
+| Secrets | `SUPABASE_SECRET_KEY`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` are stored as Worker secrets |
 
-### D. Then I can
-- put your Supabase URL and Account ID in `wrangler.jsonc`
-- run `wrangler dev` and do a real upload → list → preview → delete against your dev project. `wrangler dev` uses the real R2 bucket, so you'll need to have run `npx wrangler login` once.
-- confirm live that R2 rejects an upload of the wrong size
-- deploy with `wrangler deploy` (with your OK)
+**How it was set up:**
+- `wrangler login` (OAuth in the browser) → `wrangler r2 bucket create quickdrop-files --location enam`.
+- The R2 token was created in the dashboard. You copied its keys and the Supabase secret key into `backend/workers/.dev.vars` (git-ignored); I never saw the values.
+- Opening Workers & Pages registered the account's `workers.dev` subdomain. `wrangler dev` needs it because the R2 binding is `remote: true`.
+- Deployed with `wrangler deploy --secrets-file .dev.vars`, which uploads the secrets in the same step straight from the file.
+- Verified with the live end-to-end test (§8.1).
+
+### C. Changing a secret later
+1. Edit `backend/workers/.dev.vars`.
+2. Run `npx wrangler deploy --secrets-file .dev.vars` from `backend/workers` (or `npx wrangler secret put NAME`, which prompts for the value).
+3. Never paste secrets into chat or commit them.
+
+To rotate the R2 keys, use **R2 → API Tokens → ⋯ → Roll** on `quickdrop-worker`, then do the steps above.
+
+### D. Still to do
+- **Bucket CORS rule:** allow `PUT`/`GET` from the extension's origin (`chrome-extension://<id>`) once the extension has an id. Native mobile apps don't need CORS.
+- **`ALLOWED_ORIGINS` in `wrangler.jsonc`:** set it to the extension's origin at the same time.
+- **How future migrations get applied:** SQL Editor or `supabase db push`, to be decided.

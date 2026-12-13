@@ -21,7 +21,7 @@ Supabase (Postgres + Auth) for metadata and sessions, Cloudflare R2 for file byt
 
 ## Status
 
-- **Backend:** built and tested locally, not deployed yet. See [docs/BACKEND.md](docs/BACKEND.md) for how it works and the setup steps.
+- **Backend:** built, deployed to Cloudflare (`https://quickdrop-api.neelamronith29.workers.dev`) and verified end to end against the live Supabase project and R2 bucket. See [docs/BACKEND.md](docs/BACKEND.md) for how it works and the setup steps.
 - **Chrome extension, mobile app:** not started.
 
 Requirements: [docs/TASKS.md](docs/TASKS.md).
