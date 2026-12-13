@@ -3,7 +3,7 @@
 This document explains every piece of the backend: **what** it is, **how** it was built, and **which technologies** it uses. It's updated as features are added.
 
 - Code: `backend/workers` (API), `supabase/migrations` (database), `packages/shared` and `packages/validation` (shared code)
-- Status: built and tested locally. **Not deployed yet**; that needs your accounts (see [Setup](#10-setup-what-you-need-to-do)).
+- Status: built and tested locally. **Not deployed yet**; that needs your accounts (see [Setup](#11-setup-what-you-need-to-do)).
 
 ---
 
@@ -87,14 +87,14 @@ corepack pnpm -r test          # run all tests
 
 | Rule | Detail |
 |---|---|
-| Free-tier limits (`LIMITS`) | 100 MB per file, 1 GB total per user, 100 active files, 255-character names, 64-character device names. They're kept low on purpose until real storage costs are known. |
-| File-name cleaning (`sanitizeFileName`) | Normalizes Unicode (NFC). Replaces `/`, `\` and control characters with `_`, so names can't be used for path tricks. Strips leading dots. Truncates long names but keeps the extension (`aaaa….jpeg`). Counts characters by code point, so emoji are never cut in half. |
+| Free-tier limits (`LIMITS`) | 100 MB per file, 1 GB total per user, 100 active files, 10 devices, 255-character names, 64-character device names. They're kept low on purpose until real storage costs are known. |
+| File-name cleaning (`sanitizeFileName`) | Normalizes Unicode (NFC). Removes invisible and right-to-left override characters, which can disguise a name: `invoice‮fdp.exe` displays as `invoiceexe.pdf`. Replaces `/`, `\` and control characters with `_`, so names can't be used for path tricks. Rejects absurdly long input before doing any work on it. Strips leading dots. Truncates long names but keeps the extension (`aaaa….jpeg`). Counts characters by code point, so emoji are never cut in half. |
 | MIME type cleaning (`normalizeMimeType`) | Lowercases the type and drops `; charset=…`. Anything malformed becomes `application/octet-stream`, which also blocks header-injection tricks like `text/html\r\nX-Evil: 1`. |
 | Safe preview check (`isInlinePreviewable`) | Only images, video, audio, PDF and plain text/CSV/Markdown/JSON can be shown in the browser. **HTML, SVG, XML and JavaScript are always downloaded, never rendered**, because they can run scripts. |
 | Expiry (`computeExpiresAt`) | Turns an option like `1h` into an exact time; `never` gives `null`. |
 | Request validators | `validateCreateUpload` and `validateRegisterDevice` check every field's type and range and return either a clean value or an error code. |
 
-**Tests:** `packages/validation/test/validation.test.ts`, 38 tests covering edge cases such as the exact size limit, emoji names, path traversal and bad MIME types.
+**Tests:** `packages/validation/test/validation.test.ts`, 40 tests covering edge cases such as the exact size limit, emoji names, path traversal, disguised names and bad MIME types.
 
 ---
 
@@ -107,7 +107,7 @@ corepack pnpm -r test          # run all tests
 | Table | What it stores |
 |---|---|
 | `profiles` | One row per user (`plan` = `free` for now). Created **automatically** at sign-up by a trigger on `auth.users`. |
-| `files` | One row per file: owner, R2 key, name, MIME type, size, status (`pending`/`ready`), created/expires/uploaded times. **No file contents.** |
+| `files` | One row per file: owner, R2 key, name, MIME type, size, status, created/expires/uploaded times. **No file contents.** Status is `pending` (upload link issued), `ready` (in the inbox) or `deleted`. `deleted` is an internal tombstone, explained in [§6.8](#68-deleting-delete-v1filesid). |
 | `devices` | Each browser or phone the user registers: name, platform (`chrome`/`ios`/`android`), last seen. |
 
 Constraints in the database repeat the important rules (name length, positive size, expiry after creation), so bad data can't get in even through a bug.
@@ -116,19 +116,20 @@ Constraints in the database repeat the important rules (name length, positive si
 
 This is enforced by Postgres itself, not just by the app:
 
-- **Row Level Security (RLS)** is on for every table. A signed-in user can **read only their own rows** (`auth.uid() = owner_id`). The apps need this read access for Realtime sync later.
-- **Apps cannot write anything directly.** All `insert`, `update` and `delete` rights are revoked from app users. Every change goes through the Worker, which uses the server-only secret key and checks ownership itself.
+- **Row Level Security (RLS)** is on for every table. A signed-in user can **read only their own rows** (`auth.uid() = owner_id`).
+- **Apps get exactly one right: `SELECT`.** Supabase grants everything by default, so the migration revokes it all and grants back only `SELECT`. Logged-out visitors (`anon`) get nothing. Every change goes through the Worker, which uses the server-only secret key and checks ownership itself.
 - The database functions below can **only be called by the Worker**: `execute` is revoked from everyone else. Otherwise a user could call `create_pending_file` directly and claim to be someone else.
-- `files` is added to Supabase's Realtime publication, so open apps can be told about new or deleted files.
+- **Realtime is deliberately off for now.** Supabase Realtime doesn't apply RLS to DELETE events, so turning it on for `files` would tell every user the ids of other users' deleted files. Live sync (Phase 6) will use a private channel per user instead.
 
 ### 5.3 Functions (only the Worker calls these)
 
 | Function | What it does | How |
 |---|---|---|
-| `create_pending_file` | Checks quota and creates the file row **in one atomic step**. | Takes a per-user lock (`pg_advisory_xact_lock`), so two uploads at the same moment can't both pass the quota check. Expired files don't count toward quota. Raises `QUOTA_FILES_EXCEEDED` or `QUOTA_BYTES_EXCEEDED`. |
+| `create_pending_file` | Checks quota and creates the file row **in one atomic step**. | Takes a per-user lock (`pg_advisory_xact_lock`), so two uploads at the same moment can't both pass the quota check. Expired files don't count toward quota; tombstones do, until cleanup removes them. Raises `QUOTA_FILES_EXCEEDED` or `QUOTA_BYTES_EXCEEDED`. |
 | `list_files` | Returns one page of the inbox: ready, unexpired files, newest first. | Keyset pagination ("give me rows older than this one"). This stays fast however many files there are, unlike `OFFSET`. |
-| `files_due_for_cleanup` | Lists what the cleanup job should delete. | Expired files, plus `pending` uploads more than 1 hour old that were never finished. |
-| `register_device` | Adds a device, or updates its name and last-seen time. | A single `insert … on conflict` statement. Returns nothing if the device id belongs to a different user, so ids can't be taken over. |
+| `files_due_for_cleanup` | Lists what the cleanup job should delete. | Expired files, plus `pending` uploads and `deleted` tombstones more than 30 minutes old. |
+| `delete_files` | Deletes a batch of rows by id (cleanup). | The ids go in the request body. The first version put 500 ids in the URL (~20 KB), which gateways can reject, and that would have stalled cleanup forever. |
+| `register_device` | Adds a device, or updates its name and last-seen time. | `insert … on conflict`. Returns nothing if the device id belongs to a different user, so ids can't be taken over. Raises `DEVICE_LIMIT_EXCEEDED` past 10 devices per user. |
 
 ### 5.4 Indexes
 
@@ -138,13 +139,18 @@ This is enforced by Postgres itself, not just by the app:
 
 ### 5.5 How it's tested
 
-`backend/workers/test/migration.test.ts` runs **the real migration file** on [PGlite](https://pglite.dev), a full Postgres compiled to WebAssembly that runs inside the test process with no Docker. A small stub sets up what Supabase normally provides: the `auth` schema, the `anon`/`authenticated`/`service_role` roles and the Realtime publication. 14 tests cover:
+`backend/workers/test/migration.test.ts` runs **the real migration file** on [PGlite](https://pglite.dev), a full Postgres compiled to WebAssembly that runs inside the test process with no Docker. A small stub sets up what Supabase normally provides: the `auth` schema, the `anon`/`authenticated`/`service_role` roles and the Realtime publication. 20 tests cover:
 - profile auto-creation
-- quota limits, including concurrent-safe accounting and expired files not counting
-- pagination order
-- cleanup selection
-- device takeover prevention
-- **RLS:** user A can't see user B's files, and can't insert, update, delete or call Worker-only functions
+- quota limits, including expired files not counting and tombstones counting
+- pagination order, including rows with **identical microsecond timestamps** (no row skipped or repeated)
+- the page-size limit
+- cleanup selection, including tombstones
+- the bulk delete
+- the device limit and takeover prevention
+- **permissions:**
+  - the only grant signed-in users have is SELECT
+  - `files` is not in the Realtime publication
+  - user A can't see user B's files, and can't insert, update, delete or call Worker-only functions
 
 ---
 
@@ -180,13 +186,15 @@ This is enforced by Postgres itself, not just by the app:
    - algorithm: ES256 or RS256 only, so the `alg: none` trick is blocked
    - expiry
    - `role = authenticated`, and the user isn't anonymous
-4. If the JWKS endpoint can't be reached, the Worker returns a 500, not a 401. A 401 would make apps think the user was logged out.
+4. Only problems with the token itself (bad signature, expired, wrong issuer, and so on) return 401. If Supabase's key endpoint is down or returns garbage, the Worker returns a 500. A 401 would make every app sign its user out during a Supabase hiccup.
 
 > Requires **asymmetric JWT signing keys** to be enabled in Supabase (see Setup).
 
 ### 6.3 Rate limiting
 
-After the login check, each user is allowed **120 requests per minute** (per Cloudflare location). This uses the Workers [Rate Limiting binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/), configured in `wrangler.jsonc`. Going over the limit returns `429 RATE_LIMITED`.
+After the login check, each user is allowed **120 requests per minute** (per Cloudflare location). This uses the Workers [Rate Limiting binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/), configured in `wrangler.jsonc`. Going over the limit returns `429 RATE_LIMITED`. If the binding is missing from a deploy, every request fails rather than silently running with no limit.
+
+**Body size limit:** request bodies over 16 KB are rejected before they're read. Every legitimate request is a few hundred bytes; the file bytes themselves go to R2.
 
 ### 6.4 CORS
 
@@ -200,19 +208,26 @@ Browsers only let the Chrome extension call the API if the API allows its origin
 ```
 1. Validates the body with the shared rules.
 2. Calls `create_pending_file`, which checks quota and creates a `pending` row atomically.
-3. Builds a **presigned PUT URL** for R2, valid for **15 minutes**.
+3. Builds a **presigned PUT URL** for R2, valid for **15 minutes**, and tied to the exact declared size and type.
 4. Returns `201` with `{ file, uploadUrl, uploadHeaders, uploadUrlExpiresAt }`.
 
 **The app then uploads directly to R2:** `PUT uploadUrl` with the file as the body and `uploadHeaders` (the `Content-Type`).
 
 **Step 2: `POST /v1/files/:id/complete`**
 1. Checks that the file belongs to this user.
-2. Asks R2 whether the object exists (`HEAD`) and how big it is.
-3. If it's missing: `409 UPLOAD_INCOMPLETE`, and the app can retry.
-4. If the size doesn't match what was declared, the object **and** the row are deleted and the API returns `400 SIZE_MISMATCH`. This stops someone declaring 1 KB to pass the quota check and then uploading 5 GB.
-5. Otherwise the file is marked `ready` and now appears in the inbox. Calling `complete` twice is harmless.
+2. Refuses with `410` if more than 20 minutes have passed since step 1. That's comfortably after the upload link dies (15 min) and before cleanup removes abandoned uploads (30 min), so cleanup can never delete a file that `/complete` has just confirmed.
+3. Asks R2 whether the object exists (`HEAD`) and how big it is.
+4. If it's missing: `409 UPLOAD_INCOMPLETE`, and the app can retry.
+5. If the size doesn't match what was declared, the object is deleted, the row becomes a tombstone, and the API returns `400 SIZE_MISMATCH`. This is a second line of defence; the signed size (below) should already stop it.
+6. Otherwise the file is marked `ready` and now appears in the inbox. Calling `complete` twice is harmless.
 
-**How the signed URL works (`src/storage.ts`):** R2 accepts the S3 protocol, so the Worker signs URLs with AWS Signature V4 (`aws4fetch`) using an R2 API token. The signature covers the method, the object path, the expiry time and the `Content-Type` header. Changing any of them, or using the URL after it expires, makes R2 reject the request. Content-Type is included on purpose (aws4fetch normally leaves it out), so an app can't approve an upload as `image/png` and then send it as `text/html`.
+**How the signed URL works (`src/storage.ts`):** R2 accepts the S3 protocol, so the Worker signs URLs with AWS Signature V4 (`aws4fetch`) using an R2 API token. The signature covers:
+- the method and object path
+- the expiry time
+- the **`Content-Type`** header, so an app can't approve an upload as `image/png` and then send it as `text/html`
+- the **`Content-Length`** header, so R2 accepts **exactly** the number of bytes charged to the user's quota. Without this, someone could declare 1 byte, finish the upload, then overwrite it with gigabytes through the same link.
+
+aws4fetch normally leaves both headers out, so they're turned on deliberately (`allHeaders`). Changing any signed value, or using the URL after it expires, makes R2 reject the request. Apps don't set `Content-Length` themselves; browsers and React Native set it from the file automatically.
 
 **Object keys** are `<userId>/<fileId>`, generated by the database, never taken from the file name.
 
@@ -225,7 +240,7 @@ Browsers only let the Chrome extension call the API if the API allows its origin
 
 ### 6.7 Previewing / downloading: `GET /v1/files/:id/url?disposition=inline|attachment`
 
-- Returns `{ url, disposition, expiresAt }`: a **presigned GET URL valid for 5 minutes**.
+- Returns `{ url, disposition, expiresAt }`: a **presigned GET URL valid for 5 minutes**, or less if the file expires sooner. A link never outlives its file.
 - `inline` lets the browser or app show the file. `attachment` makes it download.
 - **Safety:** risky types (HTML, SVG, JavaScript, unknown types) are always served as `attachment`, even if `inline` was asked for.
 - The URL also tells R2 which `Content-Type` and `Content-Disposition` to answer with, so the download keeps the original file name. A plain-ASCII fallback is included for old clients, alongside the exact name with emoji or accents.
@@ -233,8 +248,14 @@ Browsers only let the Chrome extension call the API if the API allows its origin
 
 ### 6.8 Deleting: `DELETE /v1/files/:id`
 
-Deletes the R2 object **first**, then the database row, and returns `204`.
-**Why this order:** if the row delete fails, the user just tries again; deleting an R2 object that's already gone still succeeds. The other order could leave bytes in R2 that nothing points to, paid for forever.
+Deletes the R2 object **first**, then deals with the row, and returns `204`.
+- **Why this order:** if the row step fails, the user just tries again; deleting an R2 object that's already gone still succeeds. The other order could leave bytes in R2 that nothing points to, paid for forever.
+- **Tombstones:** if the file was created less than ~16 minutes ago, its upload link might still work. Deleting the row then would let someone re-upload through the old link and create bytes that no row tracks, which cleanup would never find and quota would never count. So instead the row is marked `deleted`:
+  - it's hidden everywhere (404)
+  - it still counts toward quota
+  - cleanup removes the R2 key **and** the row after 30 minutes, catching any re-upload
+
+  Older files are deleted outright.
 
 ### 6.9 Errors
 
@@ -258,7 +279,7 @@ Every error looks like `{ "error": { "code": "…", "message": "…" } }`.
 ```json
 { "id": "<uuid the app generates once and stores>", "name": "Work MacBook", "platform": "chrome" }
 ```
-Registers the device, or updates its name and last-seen time if it already exists. Device ids can't be taken over from another account.
+Registers the device, or updates its name and last-seen time if it already exists. Device ids can't be taken over from another account. Each user can have up to 10 devices.
 
 ### 6.11 Health check: `GET /health`
 
@@ -273,9 +294,9 @@ Returns `{ "ok": true }` and needs no login, for uptime checks.
 **How:**
 - A **Cron Trigger** in `wrangler.jsonc` (`*/5 * * * *`) runs the Worker's `scheduled` handler every 5 minutes.
 - Each run:
-  1. asks the database for up to 500 rows due for cleanup (expired files, plus uploads started over 1 hour ago and never finished)
+  1. asks the database for up to 500 rows due for cleanup: expired files, plus unfinished uploads and tombstones over 30 minutes old
   2. deletes those objects from R2 in one call (R2 allows up to 1000 keys per call)
-  3. deletes the rows
+  3. deletes the rows through `delete_files`, with the ids in the request body
   4. repeats, up to 20 batches (10,000 files) per run, so one run never hits Worker time limits
 - **Reliability:** a row is only deleted after its R2 object is gone, and deleting a missing object counts as success. If anything fails, the run stops and logs the error, and the next run 5 minutes later picks up the same rows. Nothing gets stuck.
 - Until cleanup runs, expired files are already hidden from the inbox and refused by the URL endpoint, so a file is never reachable after its expiry time.
@@ -288,10 +309,11 @@ Returns `{ "ok": true }` and needs no login, for uptime checks.
 
 | Suite | Count | What it covers |
 |---|---|---|
-| `packages/validation/test` | 38 | All validation rules |
-| `backend/workers/test/migration.test.ts` | 14 | The real SQL on PGlite: quotas, pagination, cleanup, RLS, permissions |
-| `backend/workers/test/app.test.ts` | 30 | Every route through Hono with fake services: auth, CORS, rate limit, upload flow, listing and pagination, signed URLs, delete, devices |
-| `backend/workers/test/auth-storage.test.ts` | 11 | Real JWT signing and verification (wrong key, expired, wrong issuer or audience, anonymous, `alg: none`) and real SigV4 presigning |
+| `packages/validation/test` | 40 | All validation rules |
+| `backend/workers/test/migration.test.ts` | 20 | The real SQL on PGlite: quotas, tombstones, µs-tie pagination, cleanup, devices, RLS, grants |
+| `backend/workers/test/app.test.ts` | 40 | Every route through Hono with fake services: auth, CORS, rate limit, body limit, upload flow and deadline, tombstones and re-upload, listing and pagination, signed-URL lifetime, delete, devices |
+| `backend/workers/test/auth-storage.test.ts` | 12 | Real JWT signing and verification (wrong key, expired, wrong issuer or audience, anonymous, `alg: none`, key endpoint down) and real SigV4 presigning, including the signed size |
+| `backend/workers/test/db.test.ts` | 6 | The exact HTTP requests supabase-js sends (bulk delete in the body, filters, interval argument) and how database errors are mapped |
 | `backend/workers/test/cleanup.test.ts` | 5 | Cleanup job behavior and failure recovery |
 
 Run them:
@@ -300,28 +322,52 @@ cd packages/validation && npx vitest run
 cd backend/workers && npx vitest run && npx tsc -p . && npx tsc -p test
 ```
 
-**Not tested yet (needs your accounts):** real calls to Supabase's REST API and to R2. These get checked once the project is deployed to a dev environment.
+**Not tested yet (needs your accounts):** real calls to Supabase's REST API and to R2. These get checked once the project is deployed to a dev environment. The most important live check is **that R2 rejects an upload whose size differs from the signed `Content-Length`**. The code signs it correctly (tested), but R2's enforcement can only be confirmed against a real bucket.
 
 ---
 
 ## 9. Known limitations / next steps
 
 - **Account deletion:** deleting a user in Supabase deletes their rows, but not their R2 objects. An account-deletion endpoint that removes R2 objects first is still to do.
-- **Upload size check happens after upload:** R2 accepts the bytes before `/complete` checks the size. Oversized uploads are deleted right away, and abandoned ones by cleanup within about an hour. A per-bucket R2 lifecycle rule (delete anything older than 31 days) is recommended as a backup.
+- **Orphan sweep:** cleanup works from database rows. Bytes with no row (for example after a user is deleted in the Supabase dashboard) aren't found yet. A future job could list the bucket and delete keys that have no row.
+- **Live sync:** Realtime is off for now (see §5.2). It will be built with per-user private channels in Phase 6.
+- **Revoked sessions:** tokens are checked locally, so a token stays valid until it expires (Supabase default: 1 hour) even after sign-out. Keep the token lifetime short.
+- **File serving domain:** previews are served from R2's shared `*.r2.cloudflarestorage.com` domain. A dedicated custom domain for user content is better long-term.
 - **Thumbnails:** not built yet. The plan is for apps to create small thumbnails on the device and upload them alongside the file, which avoids paid image processing.
 - **Sharing links, paid plans, Google/Apple sign-in:** later phases.
 - **Cleanup alerts:** failures are only logged (visible in Cloudflare's Workers logs). No alerting yet.
 
 ---
 
-## 10. Setup: what you need to do
+## 10. Independent review and what was fixed
+
+After the first version, two independent reviewers (correctness and security) went through the whole backend. Everything they found was fixed, with a test for each fix:
+
+| Finding | Severity | Fix |
+|---|---|---|
+| Upload links weren't tied to a size, and still worked after delete or `/complete`. Someone could store unlimited, uncounted data. | High | Size is signed into the link (§6.5); recent deletes become tombstones (§6.8) |
+| Cleanup's bulk delete built a ~20 KB URL, which could stall cleanup forever once ~200 files were due | High | `delete_files` RPC, ids in the body (§5.3) |
+| A Supabase key-endpoint outage returned 401, signing everyone out | Medium | Only token errors are 401 (§6.2) |
+| Realtime would have leaked other users' deleted-file ids | Medium | Realtime off until per-user channels exist (§5.2) |
+| `limit=100` could never return a next page | Medium | Database no longer clamps below the API's limit |
+| `/complete` could race cleanup and confirm a file that was then deleted | Medium | 20-minute `/complete` deadline vs 30-minute cleanup grace |
+| Download links could outlive the file | Low | Link lifetime capped at time-to-expiry |
+| A tampered cursor caused a 500 | Low | Strict timestamp check, 400 |
+| No request-body limit; no device cap; rate limiter optional | Low | 16 KB limit; 10 devices; limiter required |
+| Signed-in users had more table rights than needed | Low | Exactly `SELECT` |
+| Disguised file names (`invoice‮fdp.exe`) | Low | Invisible and bidi characters removed |
+| Local dev couldn't complete uploads | Low | R2 binding uses the real bucket in `wrangler dev` |
+
+---
+
+## 11. Setup: what you need to do
 
 These steps need your accounts, so I can't do them for you.
 
 ### A. Supabase
 1. Create a project at [supabase.com](https://supabase.com) (the free tier is fine).
 2. **Project Settings → JWT Keys:** make sure **asymmetric signing keys** (ECC P-256 / ES256) are in use. If the project still uses the legacy shared secret, migrate to the new signing keys. The Worker only accepts asymmetrically signed tokens.
-3. **Authentication → Providers:** make sure Email is enabled.
+3. **Authentication → Providers:** make sure Email is enabled, and turn on **Confirm email**. Every account gets free storage, so unconfirmed throwaway sign-ups would multiply costs.
 4. Run the migration. The easiest way is to paste `supabase/migrations/20261212000000_init.sql` into **SQL Editor** and run it.
 5. Send me:
    - **Project URL** (`https://xxxx.supabase.co`): not secret
@@ -352,5 +398,6 @@ npx wrangler secret put R2_SECRET_ACCESS_KEY
 
 ### D. Then I can
 - put your Supabase URL and Account ID in `wrangler.jsonc`
-- run `wrangler dev` and do a real upload → list → preview → delete against your dev project
+- run `wrangler dev` and do a real upload → list → preview → delete against your dev project. `wrangler dev` uses the real R2 bucket, so you'll need to have run `npx wrangler login` once.
+- confirm live that R2 rejects an upload of the wrong size
 - deploy with `wrangler deploy` (with your OK)

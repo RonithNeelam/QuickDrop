@@ -21,4 +21,16 @@ Supabase (Postgres + Auth) for metadata and sessions, Cloudflare R2 for file byt
 
 ## Status
 
-Scaffold only. See [docs/TASKS.md](docs/TASKS.md) for the work breakdown.
+- **Backend:** built and tested locally, not deployed yet. See [docs/BACKEND.md](docs/BACKEND.md) for how it works and the setup steps.
+- **Chrome extension, mobile app:** not started.
+
+Requirements: [docs/TASKS.md](docs/TASKS.md).
+
+## Commands
+
+```bash
+corepack pnpm install
+corepack pnpm -r typecheck
+corepack pnpm -r test
+cd backend/workers && npx wrangler dev   # needs .dev.vars and wrangler login
+```
