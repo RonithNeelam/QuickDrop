@@ -114,7 +114,8 @@ describe('createApiClient', () => {
       json({ files: [file('a'), file('b')], nextCursor: 'c1' }),
       json({ files: [file('c')], nextCursor: null }),
     ]);
-    const files = await client.listAllFiles();
+    const { listAllFiles } = client; // works detached from the client object
+    const files = await listAllFiles();
     expect(files.map((f) => f.id)).toEqual(['a', 'b', 'c']);
     expect(calls[0]!.url).toBe('https://api.test/v1/files?limit=100');
     expect(calls[1]!.url).toBe('https://api.test/v1/files?limit=100&cursor=c1');

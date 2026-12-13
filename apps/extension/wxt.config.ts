@@ -15,5 +15,7 @@ export default defineConfig({
     // No host permissions: requests to the API and R2 go through normal CORS.
     permissions: ['storage', 'offscreen', 'unlimitedStorage'],
     action: { default_title: 'QuickDrop' },
+    // runtime.getContexts (used to find the offscreen uploader) needs Chrome 116.
+    minimum_chrome_version: '116',
   },
 });

@@ -1,8 +1,9 @@
 import type { Session } from '@supabase/supabase-js';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { clearAccountState } from '../lib/settings';
 import { supabase } from '../lib/supabase';
 import { AuthScreen } from './AuthScreen';
+import { resetUploads } from './enqueue';
 import { Inbox } from './Inbox';
 
 export type AppMode = 'popup' | 'page';
@@ -23,11 +24,14 @@ export function App({ mode }: { mode: AppMode }) {
     };
   }, []);
 
-  async function signOut() {
-    await supabase.auth.signOut().catch(() => undefined);
+  // Stable identity: Inbox's effects depend on it and must not re-run on auth events.
+  const signOut = useCallback(async () => {
+    // Stop and drop this account's queued uploads first, so none run under the next account.
+    await resetUploads().catch((err) => console.error('QuickDrop: clearing uploads failed', err));
+    await supabase.auth.signOut({ scope: 'local' }).catch(() => undefined);
     await clearAccountState();
     setSession(null);
-  }
+  }, []);
 
   if (session === undefined) {
     return <div className="flex h-full items-center justify-center p-8 text-sm text-neutral-500">Loading…</div>;

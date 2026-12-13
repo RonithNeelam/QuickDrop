@@ -1,56 +1,56 @@
 import type { ExpiryOption } from '@quickdrop/shared';
 import { browser } from 'wxt/browser';
 import { putBlob } from '../lib/blobStore';
-import { getAccessToken } from '../lib/supabase';
-import { precheckFile, type NewUploadJob, type UploadMessage } from '../lib/uploads';
-
-/** The uploader gets a token that stays valid for a while, since it can't refresh it. */
-const UPLOAD_TOKEN_MIN_VALIDITY_MS = 10 * 60 * 1000;
+import { userMessage } from '../lib/errors';
+import { currentUserId } from '../lib/supabase';
+import { precheckFile, uploadName, type UploadMessage } from '../lib/uploads';
 
 /**
  * Queues files for background upload. Returns messages for files that were rejected
- * up front (too large, empty); the rest are handed to the background uploader.
+ * (too large, empty, couldn't be saved); the rest are handed to the background uploader.
+ *
+ * Each file is queued as soon as it's saved, so if the popup closes partway through a
+ * big drop, the files saved so far still upload.
  */
 export async function enqueueFiles(files: File[], expiry: ExpiryOption): Promise<string[]> {
   const problems: string[] = [];
-  const accepted: Array<{ file: File; job: NewUploadJob }> = [];
+  const ownerId = await currentUserId();
+  if (!ownerId) return ['Your session expired. Please sign in again.'];
+
   for (const file of files) {
     const problem = precheckFile(file, expiry);
     if (problem) {
       problems.push(problem);
       continue;
     }
-    accepted.push({
-      file,
-      job: {
-        id: crypto.randomUUID(),
-        name: file.name || 'pasted-file',
-        mimeType: file.type || 'application/octet-stream',
-        sizeBytes: file.size,
-        expiry,
-      },
-    });
+    const job = {
+      id: crypto.randomUUID(),
+      ownerId,
+      name: uploadName(file),
+      mimeType: file.type || 'application/octet-stream',
+      sizeBytes: file.size,
+      expiry,
+    };
+    try {
+      await putBlob(job.id, file);
+    } catch (err) {
+      problems.push(`"${job.name}" couldn't be saved for upload (${userMessage(err)}).`);
+      continue;
+    }
+    await browser.runtime.sendMessage({ type: 'uploads/enqueue', jobs: [job] } satisfies UploadMessage);
   }
-  if (accepted.length === 0) return problems;
-
-  const accessToken = await getAccessToken(UPLOAD_TOKEN_MIN_VALIDITY_MS);
-  if (!accessToken) return [...problems, 'Your session expired. Please sign in again.'];
-
-  // Save every file before telling the background, so the uploader always finds it.
-  await Promise.all(accepted.map(({ file, job }) => putBlob(job.id, file)));
-  const msg: UploadMessage = { type: 'uploads/enqueue', jobs: accepted.map((a) => a.job), accessToken };
-  await browser.runtime.sendMessage(msg);
   return problems;
 }
 
-export async function retryUpload(id: string): Promise<string | null> {
-  const accessToken = await getAccessToken(UPLOAD_TOKEN_MIN_VALIDITY_MS);
-  if (!accessToken) return 'Your session expired. Please sign in again.';
-  await browser.runtime.sendMessage({ type: 'uploads/retry', id, accessToken } satisfies UploadMessage);
-  return null;
+function send(msg: UploadMessage) {
+  return browser.runtime.sendMessage(msg);
 }
 
+export const retryUpload = (id: string) => send({ type: 'uploads/retry', id });
+export const cancelUpload = (id: string) => send({ type: 'uploads/cancel', id });
+export const resumeUploads = () => send({ type: 'uploads/resume' });
 export async function dismissUploads(ids: string[]): Promise<void> {
-  if (ids.length === 0) return;
-  await browser.runtime.sendMessage({ type: 'uploads/dismiss', ids } satisfies UploadMessage);
+  if (ids.length > 0) await send({ type: 'uploads/dismiss', ids });
 }
+/** Sign-out: drop this account's queue (running uploads are stopped). */
+export const resetUploads = () => send({ type: 'uploads/reset' });

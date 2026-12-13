@@ -8,7 +8,7 @@ import { userMessage } from '../lib/errors';
 import { FILE_KIND_LABELS, FILE_KINDS, applyView, fileKind, formatBytes, totalBytes, type InboxView } from '../lib/format';
 import { DEFAULT_EXPIRY, getDefaultExpiry, registerDeviceIfDue, setDefaultExpiry } from '../lib/settings';
 import type { AppMode } from './App';
-import { dismissUploads, enqueueFiles, retryUpload } from './enqueue';
+import { cancelUpload, dismissUploads, enqueueFiles, resumeUploads, retryUpload } from './enqueue';
 import { FileRow, getUrl } from './FileRow';
 import { useNow, useOnline, useUploadJobs } from './hooks';
 import { ExpandIcon, Logo, RefreshIcon, UploadIcon } from './icons';
@@ -57,15 +57,24 @@ export function Inbox({ mode, email, onSignOut }: Props) {
     [onSignOut],
   );
 
+  // Only the newest list request may update the list (an older, slower one would bring
+  // back stale rows), and files deleted here stay hidden even if a list from before the
+  // delete arrives late.
+  const requestSeq = useRef(0);
+  const deletedIds = useRef(new Set<string>());
   const refresh = useCallback(async () => {
+    const seq = ++requestSeq.current;
     setLoading(true);
     try {
-      setFiles(await api.listAllFiles());
+      const listed = await api.listAllFiles();
+      if (seq !== requestSeq.current) return;
+      setFiles(listed.filter((f) => !deletedIds.current.has(f.id)));
       setError(null);
     } catch (err) {
+      if (seq !== requestSeq.current) return;
       if (!(await signOutIfUnauthorized(err))) setError(userMessage(err));
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current) setLoading(false);
     }
   }, [signOutIfUnauthorized]);
 
@@ -77,21 +86,32 @@ export function Inbox({ mode, email, onSignOut }: Props) {
     const onVisible = () => {
       if (document.visibilityState === 'visible') void refresh();
     };
+    // Back online: reload, and restart uploads that were waiting for the network.
+    const onOnline = () => {
+      void refresh();
+      void resumeUploads().catch(() => undefined);
+    };
+    void resumeUploads().catch(() => undefined);
     document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('online', refresh);
+    window.addEventListener('online', onOnline);
     return () => {
       document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('online', refresh);
+      window.removeEventListener('online', onOnline);
     };
   }, [refresh]);
 
-  // When one of our uploads finishes, show it in the list.
-  const doneCount = Object.values(jobs).filter((j) => j.status === 'done').length;
-  const prevDone = useRef(doneCount);
+  // Finished uploads carry their file record: add them to the list directly instead of
+  // re-listing the inbox (keeps API calls low when many files finish at once).
   useEffect(() => {
-    if (doneCount > prevDone.current) void refresh();
-    prevDone.current = doneCount;
-  }, [doneCount, refresh]);
+    const finished = Object.values(jobs).flatMap((j) => (j.status === 'done' && j.file ? [j.file] : []));
+    if (finished.length === 0) return;
+    setFiles((prev) => {
+      if (prev === null) return prev; // the first list load will include them
+      const known = new Set(prev.map((f) => f.id));
+      const added = finished.filter((f) => !known.has(f.id) && !deletedIds.current.has(f.id));
+      return added.length > 0 ? [...added, ...prev] : prev;
+    });
+  }, [jobs]);
 
   const addFiles = useCallback(
     async (list: File[]) => {
@@ -168,12 +188,16 @@ export function Inbox({ mode, email, onSignOut }: Props) {
   }
 
   async function handleDelete(file: FileRecord) {
+    const removeRow = () => {
+      deletedIds.current.add(file.id);
+      setFiles((prev) => (prev ?? []).filter((f) => f.id !== file.id));
+    };
     try {
       await api.deleteFile(file.id);
-      setFiles((prev) => (prev ?? []).filter((f) => f.id !== file.id));
+      removeRow();
     } catch (err) {
       if (err instanceof ApiClientError && err.code === 'NOT_FOUND') {
-        setFiles((prev) => (prev ?? []).filter((f) => f.id !== file.id));
+        removeRow();
       } else if (!(await signOutIfUnauthorized(err))) {
         setNotice([userMessage(err)]);
       }
@@ -283,7 +307,8 @@ export function Inbox({ mode, email, onSignOut }: Props) {
 
       <UploadList
         jobs={jobs}
-        onRetry={(id) => void retryUpload(id).then((msg) => msg && setNotice([msg]))}
+        onRetry={(id) => void retryUpload(id)}
+        onCancel={(id) => void cancelUpload(id)}
         onDismiss={(ids) => void dismissUploads(ids)}
       />
 

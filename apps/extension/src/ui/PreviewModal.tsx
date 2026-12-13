@@ -12,14 +12,17 @@ interface Props {
 /** Full-size image preview inside the popup/page. Other types open in a browser tab. */
 export function PreviewModal({ file, url, onClose, onDownload }: Props) {
   const closeRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  // Mount only: the parent re-renders every second (countdowns), which must not move focus.
   useEffect(() => {
     closeRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, []);
 
   return (
     <div role="dialog" aria-modal="true" aria-label={`Preview of ${file.name}`} className="fixed inset-0 z-20 flex flex-col bg-black/90 text-white">

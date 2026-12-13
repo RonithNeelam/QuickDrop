@@ -14,11 +14,12 @@ const STATUS_TEXT: Record<UploadJob['status'], string> = {
 interface Props {
   jobs: Jobs;
   onRetry(id: string): void;
+  onCancel(id: string): void;
   onDismiss(ids: string[]): void;
 }
 
 /** Uploads in progress (and recently finished/failed ones until dismissed). */
-export function UploadList({ jobs, onRetry, onDismiss }: Props) {
+export function UploadList({ jobs, onRetry, onCancel, onDismiss }: Props) {
   const list = Object.values(jobs).sort((a, b) => a.createdAt - b.createdAt);
   if (list.length === 0) return null;
   const finished = list.filter(isFinished).map((j) => j.id);
@@ -56,6 +57,11 @@ export function UploadList({ jobs, onRetry, onDismiss }: Props) {
               {job.status === 'error' && (
                 <button type="button" aria-label={`Retry ${job.name}`} title="Retry" onClick={() => onRetry(job.id)} className="rounded p-0.5 hover:bg-neutral-200 dark:hover:bg-neutral-700">
                   <RetryIcon className="h-3.5 w-3.5" />
+                </button>
+              )}
+              {!isFinished(job) && (
+                <button type="button" aria-label={`Cancel ${job.name}`} title="Cancel" onClick={() => onCancel(job.id)} className="rounded p-0.5 hover:bg-neutral-200 dark:hover:bg-neutral-700">
+                  <CloseIcon className="h-3.5 w-3.5" />
                 </button>
               )}
               {isFinished(job) && (

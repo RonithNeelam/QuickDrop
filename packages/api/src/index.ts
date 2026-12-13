@@ -86,15 +86,17 @@ export function createApiClient(options: ApiClientOptions) {
     return json as T;
   }
 
+  /** One page of the inbox, newest first. */
+  function listFiles(params: { limit?: number; cursor?: string | null } = {}): Promise<ListFilesResponse> {
+    const q = new URLSearchParams();
+    if (params.limit !== undefined) q.set('limit', String(params.limit));
+    if (params.cursor) q.set('cursor', params.cursor);
+    const qs = q.toString();
+    return request('GET', `/v1/files${qs ? `?${qs}` : ''}`);
+  }
+
   return {
-    /** One page of the inbox, newest first. */
-    listFiles(params: { limit?: number; cursor?: string | null } = {}): Promise<ListFilesResponse> {
-      const q = new URLSearchParams();
-      if (params.limit !== undefined) q.set('limit', String(params.limit));
-      if (params.cursor) q.set('cursor', params.cursor);
-      const qs = q.toString();
-      return request('GET', `/v1/files${qs ? `?${qs}` : ''}`);
-    },
+    listFiles,
 
     /** The whole inbox. Bounded: a user can't have more than `maxActiveFiles` ready files. */
     async listAllFiles(): Promise<FileRecord[]> {
@@ -102,7 +104,7 @@ export function createApiClient(options: ApiClientOptions) {
       let cursor: string | null = null;
       // Hard stop as a guard against a server bug returning the same cursor forever.
       for (let page = 0; page < 50; page++) {
-        const res: ListFilesResponse = await this.listFiles({ limit: MAX_PAGE_SIZE, cursor });
+        const res = await listFiles({ limit: MAX_PAGE_SIZE, cursor });
         files.push(...res.files);
         if (!res.nextCursor) return files;
         cursor = res.nextCursor;

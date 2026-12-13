@@ -45,6 +45,8 @@ const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFklEQVR
 const pngPath = join(work, 'red dot.png'); writeFileSync(pngPath, png);
 const txtPath = join(work, 'notes.txt'); writeFileSync(txtPath, 'hello from the extension e2e\n');
 const bigPath = join(work, 'big.bin'); writeFileSync(bigPath, randomBytes(8 * 1024 * 1024));
+const hugePath = join(work, 'huge.bin'); writeFileSync(hugePath, randomBytes(90 * 1024 * 1024));
+const huge2Path = join(work, 'huge2.bin'); writeFileSync(huge2Path, randomBytes(90 * 1024 * 1024));
 const tooBigPath = join(work, 'too-big.bin'); closeSync(openSync(tooBigPath, 'w')); truncateSync(tooBigPath, 100 * 1024 * 1024 + 1);
 
 async function launch() {
@@ -162,6 +164,36 @@ try {
   await popup.locator('main').getByText('big.bin').waitFor({ timeout: 90000 });
   check('upload finished after the page that started it was closed', true);
   await popup.screenshot({ path: join(outDir, '2-inbox-with-files.png') });
+
+  // ---- cancel a running upload ----
+  const page2 = await ctx.newPage();
+  await page2.goto(`${base}/inbox.html`);
+  await page2.locator('main').getByText('big.bin').waitFor({ timeout: 15000 });
+  await page2.locator('input[type=file]').setInputFiles([hugePath]);
+  await page2.getByRole('button', { name: 'Cancel huge.bin' }).click();
+  await page2.getByText('Cancelled.').waitFor({ timeout: 15000 });
+  await new Promise((r) => setTimeout(r, 3000));
+  const hugeRows = await admin.from('files').select('status').eq('owner_id', userId).eq('name', 'huge.bin');
+  check('cancel stops the upload and leaves no ready file', (hugeRows.data ?? []).every((r) => r.status !== 'ready'), JSON.stringify(hugeRows.data));
+  check('cancelled upload is not in the inbox', (await page2.locator('main').getByText('huge.bin').count()) === 0);
+
+  // ---- sign out mid-upload drops the queue ----
+  await page2.locator('input[type=file]').setInputFiles([huge2Path]);
+  await page2.getByText('huge2.bin').first().waitFor();
+  await page2.getByText('Account').click();
+  await page2.getByRole('button', { name: 'Sign out' }).click();
+  await page2.getByRole('button', { name: 'Sign in' }).waitFor();
+  await page2.getByLabel('Email').fill(email);
+  await page2.getByLabel('Password').fill(password);
+  await page2.getByRole('button', { name: 'Sign in' }).click();
+  await page2.locator('main').getByText('big.bin').waitFor({ timeout: 15000 });
+  await new Promise((r) => setTimeout(r, 3000));
+  check('signing out clears the upload queue', (await page2.getByText('huge2.bin').count()) === 0);
+  const huge2Rows = await admin.from('files').select('status').eq('owner_id', userId).eq('name', 'huge2.bin');
+  check('the upload running at sign-out never completes', (huge2Rows.data ?? []).every((r) => r.status !== 'ready'), JSON.stringify(huge2Rows.data));
+  const badge = await (await ctx.serviceWorkers()[0]).evaluate(() => chrome.action.getBadgeText({}));
+  check('badge is cleared', badge === '', JSON.stringify(badge));
+  await page2.close();
 
   // ---- session survives a browser restart ----
   await ctx.close();

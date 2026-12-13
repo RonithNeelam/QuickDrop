@@ -3,7 +3,8 @@
 // Why: the popup can close at any moment, but uploads must keep going. Blobs can't be
 // sent in extension messages (they're JSON), so the popup saves each file here under its
 // job id, and the offscreen uploader (same extension origin, same database) reads it.
-// Entries are deleted when the upload finishes or fails, and all of them on browser start.
+// Entries are deleted when the upload finishes or is dismissed, on sign-out, and on browser
+// start / extension update for any entry no job refers to.
 
 const DB_NAME = 'quickdrop';
 const STORE = 'pending-uploads';
@@ -44,6 +45,11 @@ export async function getBlob(id: string): Promise<Blob | null> {
 
 export function deleteBlob(id: string): Promise<undefined> {
   return run('readwrite', (s) => s.delete(id));
+}
+
+export async function listBlobIds(): Promise<string[]> {
+  const keys = await run<IDBValidKey[]>('readonly', (s) => s.getAllKeys());
+  return keys.filter((k): k is string => typeof k === 'string');
 }
 
 export function clearBlobs(): Promise<undefined> {
