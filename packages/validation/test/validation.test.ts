@@ -35,6 +35,7 @@ describe('validateCreateUpload', () => {
     [{ ...valid, sizeBytes: LIMITS.maxFileSizeBytes + 1 }, 'FILE_TOO_LARGE'],
     [{ ...valid, expiry: '2h' }, 'INVALID_REQUEST'],
     [{ ...valid, expiry: undefined }, 'INVALID_REQUEST'],
+    [{ ...valid, name: 'x'.repeat(LIMITS.maxFileNameLength * 4 + 1) }, 'INVALID_REQUEST'],
   ])('rejects %j with %s', (input, code) => {
     const r = validateCreateUpload(input);
     expect(r.ok).toBe(false);
@@ -62,6 +63,11 @@ describe('sanitizeFileName', () => {
     const out = sanitizeFileName('a'.repeat(400) + '.jpeg')!;
     expect(Array.from(out)).toHaveLength(LIMITS.maxFileNameLength);
     expect(out.endsWith('.jpeg')).toBe(true);
+  });
+
+  it('drops invisible and bidi-override characters', () => {
+    expect(sanitizeFileName('invoice\u202Efdp.exe')).toBe('invoicefdp.exe');
+    expect(sanitizeFileName('a\u200Bb\uFEFF.txt')).toBe('ab.txt');
   });
 
   it('counts code points, not UTF-16 units, so emoji are not split', () => {

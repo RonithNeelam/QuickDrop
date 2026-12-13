@@ -19,6 +19,7 @@ export const LIMITS = {
   maxActiveFiles: 100,
   maxFileNameLength: 255,
   maxDeviceNameLength: 64,
+  maxDevicesPerUser: 10,
 } as const;
 
 export type ValidationResult<T> =
@@ -31,6 +32,11 @@ const fail = (code: ErrorCode, message: string) => ({ ok: false, code, message }
 const MIME_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/;
 // Control chars and path separators are never allowed in a stored name.
 const UNSAFE_NAME_CHARS = /[\u0000-\u001f\u007f/\\]/g;
+// Invisible and bidi-override characters can disguise a name
+// ("invoice\u202Efdp.exe" displays as "invoiceexe.pdf"); they are dropped.
+const INVISIBLE_CHARS = /[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+// Reject absurd input before doing per-character work on it.
+const MAX_RAW_NAME_LENGTH = 4 * LIMITS.maxFileNameLength;
 
 export function isExpiryOption(value: unknown): value is ExpiryOption {
   return typeof value === 'string' && (EXPIRY_OPTIONS as readonly string[]).includes(value);
@@ -49,7 +55,7 @@ export function computeExpiresAt(expiry: ExpiryOption, now: Date): Date | null {
  * Returns `null` if nothing usable is left.
  */
 export function sanitizeFileName(raw: string): string | null {
-  let name = raw.normalize('NFC').replace(UNSAFE_NAME_CHARS, '_').trim();
+  let name = raw.normalize('NFC').replace(INVISIBLE_CHARS, '').replace(UNSAFE_NAME_CHARS, '_').trim();
   // Leading dots would make hidden files on download; "." and ".." are meaningless.
   name = name.replace(/^\.+/, '').trim();
   if (name.length === 0) return null;
@@ -92,6 +98,7 @@ export function validateCreateUpload(input: unknown): ValidationResult<CreateUpl
   const { name, mimeType, sizeBytes, expiry } = input;
 
   if (typeof name !== 'string') return fail('INVALID_REQUEST', 'name must be a string');
+  if (name.length > MAX_RAW_NAME_LENGTH) return fail('INVALID_REQUEST', 'name is too long');
   const safeName = sanitizeFileName(name);
   if (safeName === null) return fail('INVALID_REQUEST', 'name is empty');
 
@@ -127,8 +134,10 @@ export function validateRegisterDevice(input: unknown): ValidationResult<Registe
   const { id, name, platform } = input;
 
   if (!isUuid(id)) return fail('INVALID_REQUEST', 'id must be a UUID');
-  if (typeof name !== 'string') return fail('INVALID_REQUEST', 'name must be a string');
-  const safeName = name.normalize('NFC').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  if (typeof name !== 'string' || name.length > MAX_RAW_NAME_LENGTH) {
+    return fail('INVALID_REQUEST', 'name must be a short string');
+  }
+  const safeName = name.normalize('NFC').replace(INVISIBLE_CHARS, '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
   if (safeName.length === 0 || Array.from(safeName).length > LIMITS.maxDeviceNameLength) {
     return fail('INVALID_REQUEST', `name must be 1-${LIMITS.maxDeviceNameLength} characters`);
   }
