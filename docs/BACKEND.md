@@ -346,6 +346,10 @@ The 32 checks:
 
 Results on 2026-12-12: **32/32 passed against `wrangler dev`, and 32/32 against the deployed Worker.**
 
+The cleanup cron was also checked on the deployed Worker with `wrangler tail`: it ran every 5 minutes with outcome `ok`, logged `cleanup ok`, and raised no exceptions.
+
+The Chrome extension's own real-browser test (25 checks, against this live backend) is in [EXTENSION.md](EXTENSION.md) §8.2.
+
 ---
 
 ## 9. Known limitations / next steps
@@ -442,7 +446,12 @@ The original setup steps, kept for reference:
 
 To rotate the R2 keys, use **R2 → API Tokens → ⋯ → Roll** on `quickdrop-worker`, then do the steps above.
 
-### D. Still to do
-- **Bucket CORS rule:** allow `PUT`/`GET` from the extension's origin (`chrome-extension://<id>`) once the extension has an id. Native mobile apps don't need CORS.
-- **`ALLOWED_ORIGINS` in `wrangler.jsonc`:** set it to the extension's origin at the same time.
+### D. CORS for the Chrome extension ✅ done (2026-12-12)
+- **API:** `ALLOWED_ORIGINS` in `wrangler.jsonc` is set to `chrome-extension://mnognblemdohipiboopjpbiodihcnlnj`. The extension's manifest `key` pins that ID; see [EXTENSION.md](EXTENSION.md) §3.
+- **R2 bucket:** CORS rules are in `backend/workers/r2-cors.json` (GET/PUT/HEAD from that origin, header `content-type`), applied with `npx wrangler r2 bucket cors set quickdrop-files --file r2-cors.json`.
+- **Checked live:** the extension's origin gets the CORS headers; other origins get none from the API and a 403 from R2. Native mobile apps send no `Origin` and don't need CORS.
+- **When publishing to the Chrome Web Store:** add the store's extension ID to both.
+
+### E. Still to do
 - **How future migrations get applied:** SQL Editor or `supabase db push`, to be decided.
+- **Supabase Auth Site URL:** still the default `http://localhost:3000`, so the confirmation email's link lands on an error page after confirming. It needs a real "Email confirmed" page.
