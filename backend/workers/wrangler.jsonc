@@ -21,7 +21,7 @@
   // R2_SECRET_ACCESS_KEY) are set with `wrangler secret put` / .dev.vars.
   "vars": {
     "SUPABASE_URL": "https://frhlfisnyxmbtplbthra.supabase.co",
-    "R2_ACCOUNT_ID": "YOUR-CLOUDFLARE-ACCOUNT-ID",
+    "R2_ACCOUNT_ID": "74ae695f30f44861847e2ddea3934719",
     "R2_BUCKET_NAME": "quickdrop-files",
     "ALLOWED_ORIGINS": ""
   }
