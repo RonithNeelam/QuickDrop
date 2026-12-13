@@ -230,7 +230,11 @@ importers:
         specifier: ^4.173.1
         version: 4.173.1(@types/node@26.6.12)(vitest@5.1.2(@types/node@26.6.12)(vite@8.4.2(@types/node@26.6.12)(esbuild@0.28.2)))
 
-  packages/api: {}
+  packages/api:
+    dependencies:
+      '@quickdrop/shared':
+        specifier: workspace:*
+        version: link:../shared
 
   packages/shared: {}
 

@@ -2,5 +2,9 @@
   "name": "@quickdrop/api",
   "version": "0.0.0",
   "private": true,
-  "description": "Typed API client"
+  "description": "Typed client for the QuickDrop Worker API, shared by the extension and the mobile app",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": { "typecheck": "tsc -p .", "test": "vitest run" },
+  "dependencies": { "@quickdrop/shared": "workspace:*" }
 }
