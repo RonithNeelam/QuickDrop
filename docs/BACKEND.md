@@ -3,7 +3,7 @@
 This document explains every piece of the backend: **what** it is, **how** it was built, and **which technologies** it uses. It's updated as features are added.
 
 - Code: `backend/workers` (API), `supabase/migrations` (database), `packages/shared` and `packages/validation` (shared code)
-- Status: built and tested locally. **Not deployed yet**; that needs your accounts (see [Setup](#11-setup-what-you-need-to-do)).
+- Status: built and tested locally. **Supabase is set up** (§11). The Worker isn't deployed yet; that needs Cloudflare (see [Setup](#11-setup-what-you-need-to-do)).
 
 ---
 
@@ -364,7 +364,31 @@ After the first version, two independent reviewers (correctness and security) we
 
 These steps need your accounts, so I can't do them for you.
 
-### A. Supabase
+### A. Supabase ✅ done (2026-12-12)
+
+| Value | |
+|---|---|
+| Project | `QuickDrop` (ref `frhlfisnyxmbtplbthra`, us-east-1, free plan) |
+| Project URL | `https://frhlfisnyxmbtplbthra.supabase.co` (in `wrangler.jsonc`) |
+| Publishable key | `sb_publishable_sp-QC-Noi3q-EezB7fELsg_VS0RB638`. Safe to ship in the apps; it only identifies the project, and RLS does the protecting. |
+| JWT signing | ES256 (asymmetric). The current key is `ab8e6686…`. |
+| Auth | Email enabled, **Confirm email** on, anonymous sign-ins off |
+| Migration | `20261212000000_init.sql` applied by hand in the SQL Editor |
+
+**How it was set up and checked:**
+- The JWT signing keys and auth settings were already correct for a new project, so nothing was changed there.
+- The migration was typed into the SQL Editor. The editor auto-indented the lines, so before running it I compared it to the file with leading whitespace removed from every line: the two matched exactly (SQL ignores indentation).
+- After running, queries confirmed:
+  - row-level security is on for all 3 tables, each with an owner-only SELECT policy
+  - signed-in users have only `SELECT`, and logged-out visitors have nothing
+  - the 5 Worker functions can only be executed by `service_role`
+  - the sign-up trigger exists
+  - nothing is in the Realtime publication
+- A logged-out probe against the live REST API with the publishable key got `permission denied` for every table read and write and for every Worker function.
+
+**Future migrations:** the project is linked to the GitHub repo, but **"Deploy to production" is off**, so pushing to `main` doesn't change the database. New migration files must be applied deliberately; how is still to be decided (SQL Editor, or `supabase db push` from the CLI).
+
+The original setup steps, kept for reference:
 1. Create a project at [supabase.com](https://supabase.com) (the free tier is fine).
 2. **Project Settings → JWT Keys:** make sure **asymmetric signing keys** (ECC P-256 / ES256) are in use. If the project still uses the legacy shared secret, migrate to the new signing keys. The Worker only accepts asymmetrically signed tokens.
 3. **Authentication → Providers:** make sure Email is enabled, and turn on **Confirm email**. Every account gets free storage, so unconfirmed throwaway sign-ups would multiply costs.

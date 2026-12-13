@@ -20,7 +20,7 @@
   // Non-secret config. Secrets (SUPABASE_SECRET_KEY, R2_ACCESS_KEY_ID,
   // R2_SECRET_ACCESS_KEY) are set with `wrangler secret put` / .dev.vars.
   "vars": {
-    "SUPABASE_URL": "https://YOUR-PROJECT-REF.supabase.co",
+    "SUPABASE_URL": "https://frhlfisnyxmbtplbthra.supabase.co",
     "R2_ACCOUNT_ID": "YOUR-CLOUDFLARE-ACCOUNT-ID",
     "R2_BUCKET_NAME": "quickdrop-files",
     "ALLOWED_ORIGINS": ""

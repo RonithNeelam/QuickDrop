@@ -21,8 +21,12 @@ Temporary cross-device file inbox: Chrome extension + mobile app share one inbox
 - Realtime NOT enabled on `files` (DELETE events bypass RLS); use per-user Broadcast later.
 - Keyset cursor keeps Postgres µs timestamp strings; never round-trip through JS Date.
 
+## Environments
+- Supabase project `frhlfisnyxmbtplbthra` (us-east-1, free). Migration 20261212000000 applied manually via SQL Editor 2026-12-12. GitHub integration linked but "Deploy to production" OFF: new migrations must be applied deliberately.
+- Publishable key (public): `sb_publishable_sp-QC-Noi3q-EezB7fELsg_VS0RB638`. Secret key lives only in `backend/workers/.dev.vars` / wrangler secrets, never in chat or repo.
+
 ## Open problems
-- Not deployed; live R2 enforcement of signed Content-Length unverified.
+- Worker not deployed (Cloudflare not set up yet); live R2 enforcement of signed Content-Length unverified.
 - No orphan sweep (R2 keys without rows, e.g. after user deletion in Supabase).
 - Account deletion endpoint, thumbnails, sync, share links: not built.
 
