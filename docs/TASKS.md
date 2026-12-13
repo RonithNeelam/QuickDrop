@@ -1,140 +1,178 @@
-# QuickDrop — Task Breakdown
+# QuickDrop — Requirements
 
-Split by owner: **Backend / Shared** (both apps depend on it), **Chrome Extension**, **Mobile App**.
-Phase numbers match the roadmap in the project brief. Build order: Backend/Shared P1–2 → Extension MVP → everything else.
-
-Legend: `[ ]` todo · **MVP** = required for the first working Chrome-extension release.
+Requirements for each of the three components. Build order is at the bottom.
 
 ---
 
-## A. Backend & Shared (both clients depend on this)
+## 1. Backend (shared by both apps)
 
-### Setup (Phase 1)
-- [ ] **MVP** Install pnpm, add root tooling: TypeScript base config, ESLint, Prettier, Vitest
-- [ ] **MVP** Create Supabase project (dev); add `supabase/` config + CLI migrations
-- [ ] **MVP** Create Cloudflare R2 bucket (dev) with CORS for extension origin and mobile
-- [ ] **MVP** Scaffold Cloudflare Worker (`backend/workers`) with Wrangler, secrets via `wrangler secret`
-- [ ] GitHub Actions: typecheck + lint + test on PR
+### Accounts and login
+- Users can create an account and sign in with email and password (Supabase Auth).
+- One account works across all of a user's devices.
+- Every API request checks the user's login token; requests without a valid token are rejected.
+- Later: Google and Apple sign-in.
 
-### Database & access rules (Phase 2)
-- [ ] **MVP** Schema: `profiles`, `files` (id, owner_id, r2_key, name, mime, size, status `pending|ready|deleted`, created_at, expires_at, thumb_key), `devices`, `share_links` (future)
-- [ ] **MVP** Row Level Security: users read/delete only their own rows; writes to `files` go through the Worker only
-- [ ] **MVP** Index on `expires_at` (cleanup) and `(owner_id, created_at desc)` (inbox)
-- [ ] Storage quota columns / per-user usage counter (Phase 4)
+### Database (Supabase Postgres — file info only)
+- Each user has a profile.
+- Each file has a record with: owner, name, type, size, upload time, expiry time, storage location, thumbnail, status.
+- Each device has a record with: owner, name, platform, last seen.
+- Later: a table for sharing links.
+- Database rules (row-level security) make sure a user can only ever see or change their own files.
+- File contents never go in the database.
 
-### API (Phase 2) — Worker, TypeScript, verifies Supabase JWT on every request
-- [ ] **MVP** JWT verification middleware (Supabase JWKS), per-user rate limiting
-- [ ] **MVP** `POST /files` — validate name/mime/size/expiry against shared rules, insert `pending` row, return presigned R2 PUT URL (short TTL)
-- [ ] **MVP** `POST /files/:id/complete` — confirm object exists in R2 (HEAD), check size matches, mark `ready`
-- [ ] **MVP** `GET /files` — list inbox (non-expired, `ready`), cursor pagination
-- [ ] **MVP** `GET /files/:id/url?disposition=inline|attachment` — presigned R2 GET URL (short TTL), owner check
-- [ ] **MVP** `DELETE /files/:id` — delete R2 object, then row
-- [ ] `GET /files/:id/thumb` (or thumbnail key returned in list) — lightweight thumbnails
-- [ ] Device registration endpoint (`devices`) for per-device labels/push tokens
+### File storage (Cloudflare R2)
+- The actual files are stored in R2.
+- Files go directly between the device and R2 through short-lived signed links, not through the server.
+- The bucket must allow requests (CORS) from the Chrome extension and the mobile app.
 
-### Expiration & quotas (Phase 4)
-- [ ] Expiry options enforced server-side: 15m, 1h, 24h, 7d, 30d (paid flag later), manual (no expiry)
-- [ ] Cron Trigger cleanup: select expired rows in batches → delete R2 objects → delete rows; idempotent, retry-safe
-- [ ] Reaper for abandoned `pending` uploads (never completed) after ~1h
-- [ ] R2 lifecycle rule as a backstop so orphaned objects can't live forever
-- [ ] Quota enforcement: total bytes per user, max file size, max active files; clear error codes
-- [ ] Cleanup observability: log failures, alert on repeated failures
+### API (Cloudflare Workers)
+- **Start an upload:** check the file's size, type and expiry, then return a signed upload link.
+- **Finish an upload:** confirm the file actually arrived in R2, then mark it ready.
+- **List the inbox:** only files that haven't expired, newest first, a page at a time.
+- **Get a file:** return a signed link to either view it in place or download it.
+- **Delete a file:** remove it from R2 and from the database.
+- **Register a device.**
+- Limit how many requests a user can send in a short time.
+- Return clear error codes: not logged in, file too large, quota full, not found, expired.
 
-### Shared packages
-- [ ] **MVP** `packages/shared`: types for `FileRecord`, API request/response shapes, error codes, expiry enum
-- [ ] **MVP** `packages/validation`: max size, allowed/blocked MIME types, filename sanitisation, expiry rules (used by clients *and* Worker — single source of truth)
-- [ ] **MVP** `packages/api`: typed fetch client (auth header injection, error mapping, token-refresh hook), works in extension and React Native
+### Expiry and cleanup
+- Expiry options: 15 minutes, 1 hour, 24 hours, 7 days, 30 days (may become paid), or no expiry until deleted by hand.
+- Expiry is enforced on the server, not just hidden in the app.
+- A scheduled job (Workers Cron Trigger) finds expired files, deletes them from R2, then deletes their database records.
+- The cleanup runs in batches and can safely be retried, so a failure never leaves files behind for good.
+- Uploads that were started but never finished are also cleaned up.
+- An R2 lifecycle rule acts as a backup so no file outlives its maximum time.
 
-### Sync (Phase 6)
-- [ ] Decide mechanism: refetch-on-open + Supabase Realtime on `files` (no polling); extension uses it only while popup is open
-- [ ] Push notifications for mobile (Expo push) — optional
+### Limits
+- Maximum size per file.
+- Maximum total storage per user.
+- Maximum number of active files.
+- No "unlimited storage" until the costs are tested.
 
-### Future (Phase 7)
-- [ ] Temporary share links (token, expiry, optional password hash), public download route
-- [ ] Shared text/URL clipboard (new item kind)
-- [ ] Payments / plans (explicitly **not** in MVP), team workspaces
+### Sync
+- When a file is added or deleted, devices that are open see it right away (Supabase Realtime).
+- Devices also refresh whenever they open.
+- The apps don't keep checking for new files on a timer.
+- Optional: push notifications for the mobile app.
 
-### Architecture flags found while reviewing the brief
-- **Popup closes when the OS file picker opens** (Chrome), which kills in-flight uploads. Run uploads in the extension service worker, or open the picker from a side panel / dashboard tab. Decide before building the upload UI.
-- **Share sheet needs a custom Expo dev build**, not Expo Go (iOS Share Extension / Android intent filter via config plugin). Plan EAS builds early.
-- **Browser-side R2 access needs CORS** on the bucket and presigned-URL signing in the Worker (e.g. `aws4fetch`); verify current R2 presign support before coding.
-- **Two backends of record** (Supabase DB + R2) can drift. Make `complete`/delete flows idempotent and let the cron reconcile.
-- **Preview ≠ no-download.** PDFs/video preview via `<iframe>`/`<video>` on signed URLs; note the caveat in the UI/README, as the brief says.
-- Consider whether D1 (Cloudflare) could replace Postgres to cut a vendor; Supabase is still justified by Auth + Realtime. Keep as-is unless costs say otherwise.
+### Shared code
+- `packages/shared`: TypeScript types for files, API requests and responses, error codes, expiry options.
+- `packages/validation`: validation rules (size, type, filename, expiry) used by both apps and the server.
+- `packages/api`: one API client used by both apps.
+
+### Later (not in the first version)
+- Temporary sharing links, with expiry and an optional password.
+- Shared clipboard for text and links.
+- Paid plans (about $1.99 and $4.99 a month).
+- Team workspaces.
 
 ---
 
-## B. Chrome Extension (`apps/extension`)
+## 2. Computer (Chrome extension)
 
-### Setup (Phase 1)
-- [ ] **MVP** WXT + React + TypeScript + Tailwind scaffold; MV3 manifest, minimal permissions (`storage`, host permission for API only)
-- [ ] **MVP** Load unpacked in Chrome; hot-reload dev loop works
+### Setup
+- Built with WXT, React, TypeScript and Tailwind, on Manifest V3.
+- Asks for as few browser permissions as possible.
 
-### MVP (Phase 3)
-- [ ] **MVP** Auth: email sign-up / sign-in / sign-out via Supabase Auth; session persisted in `chrome.storage.local`, auto-refresh
-- [ ] **MVP** Popup shell: logged-out view, inbox view, empty state
-- [ ] **MVP** Upload: file picker, drag-and-drop, paste-from-clipboard; progress; upload survives popup close (service worker)
-- [ ] **MVP** Inbox list: name, type icon, size, relative upload time, expiry countdown
-- [ ] **MVP** Image preview (lazy-loaded thumbnails, full-res on click) inside the popup
-- [ ] **MVP** Manual download (`chrome.downloads` with attachment URL)
-- [ ] **MVP** Delete with confirm/undo-style UX
-- [ ] **MVP** Error states: offline, expired session, quota exceeded, file too large
+### Login
+- Sign up, sign in and sign out with email.
+- Stays signed in between browser restarts.
 
-### Expiration & polish (Phase 4)
-- [ ] Expiry picker on upload (15m / 1h / 24h / 7d / 30d / manual) with remembered default
-- [ ] Live countdown, "expiring soon" styling, hide expired items immediately client-side
-- [ ] Quota/usage bar
+### Inbox (main screen)
+- Opening the popup shows all files straight away.
+- Each file shows: name, type icon, size, upload time, live countdown to expiry.
+- Clear message when the inbox is empty.
+- Files from the phone and from other computers show up in the same list.
 
-### Previews & organisation
-- [ ] PDF preview, video preview, text file preview, other browser-renderable types
-- [ ] Search by filename, filter by type, sort by newest/expiring soonest
-- [ ] Context-menu action: "Send to QuickDrop" on images/links/selection
-- [ ] Larger dashboard page (later) reusing the same components
+### Upload
+- Upload with a file picker, drag and drop, or paste from the clipboard.
+- Choose an expiry time, with a remembered default.
+- Progress bar while uploading.
+- An upload keeps going even if the popup closes (Chrome closes the popup when the file picker opens, so this is required).
 
-### Sync (Phase 6)
-- [ ] Refresh on popup open; Realtime subscription while open; badge for new files (no background polling)
-- [ ] Multi-computer: ensure files from other computers appear identically
+### Preview (without downloading)
+- Images: small previews load first; the full image loads on click.
+- PDFs, videos, text files and any other format the browser can display.
+
+### File actions
+- Download a file by hand.
+- Delete a file, with a confirmation.
+
+### Organization
+- Search by file name.
+- Filter by file type.
+- Sort by newest or expiring soonest.
+
+### Sync
+- Refreshes when the popup opens and updates live while it's open.
+- Badge on the extension icon when new files arrive.
+
+### Status and errors
+- Usage bar showing how much storage is used.
+- Clear messages for: offline, logged out, file too large, quota full.
+
+### Later
+- Larger dashboard page.
+- Right-click "Send to QuickDrop" option.
+- Chrome Web Store listing.
+
+---
+
+## 3. Mobile (iOS and Android)
+
+### Setup
+- Built with Expo, React Native, TypeScript and Expo Router — one codebase for iOS and Android.
+- Needs a custom development build (EAS), because the share sheet doesn't work in Expo Go.
+
+### Login
+- Sign up, sign in and sign out with email.
+- Login stored securely on the device.
+
+### Inbox (main screen)
+- Opening the app shows all files straight away.
+- Each file shows: name, type, size, upload time, expiry countdown.
+- Pull down to refresh.
+- Clear message when the inbox is empty.
+
+### Upload
+- Upload from the photo library, including screenshots and videos.
+- Upload from the files app, including PDFs and documents.
+- Choose an expiry time.
+- Show progress, allow cancelling, retry if the connection drops.
+
+### Share sheet
+- QuickDrop appears in the iOS share sheet.
+- QuickDrop appears in the Android share menu.
+- Works for images, files and links.
+- Works whether or not the app is already open.
+
+### Preview (without saving)
+- Images, videos, PDFs and text files open inside the app without being saved to the phone.
+
+### File actions
+- Save a file by hand to Photos or Files, asking for permission when needed.
+- Delete a file by swiping, with a confirmation.
+
+### Sync
+- Refreshes when the app comes back to the screen and updates live while open.
+- Optional notifications: "New file from your computer."
+
+### Polish
+- Handles being offline and shows clear errors.
+- Dark mode.
+- Works with screen readers and other accessibility features.
+- Clears temporary files left over from previews and uploads.
 
 ### Release
-- [ ] Icons, store listing, privacy policy, Chrome Web Store submission
+- App icons and splash screen.
+- Privacy labels for the App Store and Play Store.
+- Testing through TestFlight and Google Play internal testing.
+- Submission to both stores.
 
 ---
 
-## C. Mobile App (`apps/mobile`)
-
-Starts after Backend P1–2 and the extension MVP prove the API.
-
-### Setup & auth (Phase 5)
-- [ ] Expo + TypeScript + Expo Router scaffold; EAS dev build config (iOS + Android)
-- [ ] Email sign-up / sign-in / sign-out; session in `expo-secure-store`
-- [ ] Wire up shared `packages/api`, `validation`, `shared`
-
-### Core features
-- [ ] Inbox screen (open app → files immediately visible), pull-to-refresh, empty state
-- [ ] Upload from photo library (`expo-image-picker`) incl. screenshots, and videos
-- [ ] Upload from file manager (`expo-document-picker`): PDFs, docs
-- [ ] Upload progress, cancel, resumable/retry on flaky mobile networks; background upload where feasible
-- [ ] Expiry picker + live countdown
-- [ ] File preview without persisting: images, video, PDF, text (in-app viewer / WebView on signed URL)
-- [ ] Manual download/save to Photos or Files (`expo-media-library`, `expo-sharing`) with permission prompts
-- [ ] Delete (swipe action) with confirm
-
-### Share sheet (Phase 5)
-- [ ] iOS Share Extension: receive images/files/URLs from other apps
-- [ ] Android share intent filter (`SEND` / `SEND_MULTIPLE`)
-- [ ] Handle app-cold-start and already-running cases; pick expiry in share UI or use default
-
-### Sync & polish (Phase 6)
-- [ ] Refresh on foreground; Realtime while active; optional push notification "new file from your computer"
-- [ ] Offline/error handling, haptics, dark mode, accessibility
-- [ ] Clear temp/cache files created during preview and upload
-
-### Release
-- [ ] App icons/splash, privacy labels, TestFlight + Play internal testing, store submission
-
----
-
-## Suggested first sprint
-1. Backend/Shared: monorepo tooling, Supabase schema + RLS, Worker with `POST /files`, `/complete`, `GET /files`, `GET /files/:id/url`, `DELETE`, shared types/validation, API client.
-2. Extension: scaffold, login, upload, list, image preview, download, delete.
-3. Then: expiry + cron cleanup + quotas, then mobile.
+## Build order
+1. Backend.
+2. Chrome extension first version: login, upload, list, image preview, download, delete.
+3. Expiry and cleanup.
+4. Mobile app.
